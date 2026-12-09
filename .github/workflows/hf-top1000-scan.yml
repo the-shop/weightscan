@@ -9,19 +9,31 @@ on:
       limit:
         description: "Number of top HF models to scan"
         required: false
+        type: string
         default: "1000"
       sort:
         description: "Ranking feed (blended, downloads, trending, recent)"
         required: false
+        type: choice
         default: "blended"
+        options:
+          - blended
+          - downloads
+          - trending
+          - recent
       filter:
         description: "Optional HF filter tag (e.g. gguf, safetensors; leave blank for all)"
         required: false
+        type: string
         default: ""
       concurrency:
         description: "Concurrent workers"
         required: false
+        type: string
         default: "6"
+
+permissions:
+  contents: read
 
 jobs:
   scan-hf-top1000:
@@ -38,22 +50,29 @@ jobs:
       - name: Run zero-download HF Top-1000 scan
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SCAN_LIMIT: ${{ inputs.limit || '1000' }}
+          SCAN_SORT: ${{ inputs.sort || 'blended' }}
+          SCAN_FILTER: ${{ inputs.filter || '' }}
+          SCAN_CONCURRENCY: ${{ inputs.concurrency || '6' }}
         run: |
           FILTER_ARGS=()
-          if [ -n "${{ github.event.inputs.filter }}" ]; then
-            FILTER_ARGS+=(--filter "${{ github.event.inputs.filter }}")
+          if [ -n "$SCAN_FILTER" ]; then
+            FILTER_ARGS+=(--filter "$SCAN_FILTER")
           fi
           ./target/release/weightscan scan-hub \
-            --limit "${{ github.event.inputs.limit || '1000' }}" \
-            --sort "${{ github.event.inputs.sort || 'blended' }}" \
-            --concurrency "${{ github.event.inputs.concurrency || '6' }}" \
+            --limit "$SCAN_LIMIT" \
+            --sort "$SCAN_SORT" \
+            --concurrency "$SCAN_CONCURRENCY" \
             --output reports/hf-top1000.jsonl \
             --summary reports/hf-top1000-summary.md \
             "${FILTER_ARGS[@]}"
 
       - name: Publish Markdown summary to workflow page
         if: always() && hashFiles('reports/hf-top1000-summary.md') != ''
-        run: cat reports/hf-top1000-summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          if [ -f reports/hf-top1000-summary.md ]; then
+            cat reports/hf-top1000-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload scan report artifacts
         if: always()

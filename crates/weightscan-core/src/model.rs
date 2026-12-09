@@ -36,6 +36,16 @@ impl Severity {
             Severity::High | Severity::Critical => "error",
         }
     }
+
+    pub fn sarif_security_severity(&self) -> &'static str {
+        match self {
+            Severity::Info => "0.0",
+            Severity::Low => "2.5",
+            Severity::Medium => "5.0",
+            Severity::High => "7.5",
+            Severity::Critical => "9.5",
+        }
+    }
 }
 
 impl fmt::Display for Severity {
@@ -48,7 +58,7 @@ impl FromStr for Severity {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "info" => Ok(Severity::Info),
             "low" => Ok(Severity::Low),
             "medium" | "med" => Ok(Severity::Medium),
@@ -238,6 +248,11 @@ impl ScanReport {
                 .cmp(&a.severity)
                 .then_with(|| a.id.cmp(&b.id))
                 .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.location.artifact.cmp(&b.location.artifact))
+                .then_with(|| a.location.line.cmp(&b.location.line))
+                .then_with(|| a.location.key.cmp(&b.location.key))
+                .then_with(|| a.location.byte_range.cmp(&b.location.byte_range))
+                .then_with(|| a.description.cmp(&b.description))
         });
         let (score, verdict) = compute_risk_score(&self.findings);
         self.risk_score = score;
@@ -268,34 +283,39 @@ pub fn compute_risk_score(findings: &[Finding]) -> (u8, Verdict) {
         match f.severity {
             Severity::Critical => {
                 has_critical = true;
-                raw += 55;
+                raw = raw.saturating_add(55);
             }
             Severity::High => {
                 has_high = true;
-                raw += 35;
+                raw = raw.saturating_add(35);
             }
             Severity::Medium => {
                 has_medium = true;
-                raw += 16;
+                raw = raw.saturating_add(16);
             }
             Severity::Low => {
                 has_low = true;
-                raw += 6;
+                raw = raw.saturating_add(6);
             }
             Severity::Info => {}
         }
     }
 
-    if has_critical && raw < 85 {
-        raw = 85;
-    } else if has_high && raw < 60 {
-        raw = 60;
+    // Prevent lower-severity findings alone from crossing higher verdict/score tiers.
+    if has_critical {
+        raw = raw.max(85);
+    } else if has_high {
+        raw = raw.max(60);
+    } else if has_medium {
+        raw = raw.min(59);
+    } else if has_low {
+        raw = raw.min(24);
     }
 
     let score = raw.min(100) as u8;
-    let verdict = if has_critical || score >= 75 {
+    let verdict = if has_critical || (has_high && score >= 75) {
         Verdict::Malicious
-    } else if has_high || has_medium || score >= 25 {
+    } else if has_high || has_medium {
         Verdict::Suspicious
     } else if has_low {
         Verdict::Advisory
@@ -350,6 +370,29 @@ mod tests {
     }
 
     #[test]
+    fn many_low_or_medium_findings_cannot_escalate_to_malicious() {
+        let many_low: Vec<Finding> = (0..20).map(|_| mk_finding(Severity::Low)).collect();
+        let (low_score, low_verdict) = compute_risk_score(&many_low);
+        assert_eq!(low_verdict, Verdict::Advisory);
+        assert_eq!(low_score, 24);
+
+        let many_med: Vec<Finding> = (0..10).map(|_| mk_finding(Severity::Medium)).collect();
+        let (med_score, med_verdict) = compute_risk_score(&many_med);
+        assert_eq!(med_verdict, Verdict::Suspicious);
+        assert_eq!(med_score, 59);
+
+        // Multiple High findings CAN escalate to Malicious
+        let two_high_one_med = vec![
+            mk_finding(Severity::High),
+            mk_finding(Severity::High),
+            mk_finding(Severity::Medium),
+        ];
+        let (hi_score, hi_verdict) = compute_risk_score(&two_high_one_med);
+        assert_eq!(hi_verdict, Verdict::Malicious);
+        assert_eq!(hi_score, 86);
+    }
+
+    #[test]
     fn policy_check_respects_fail_on() {
         let mut r = ScanReport::new("test.gguf", Provider::Local);
         r.findings.push(mk_finding(Severity::Medium));
@@ -360,5 +403,21 @@ mod tests {
             ..Default::default()
         };
         assert!(r.exceeds_policy(&strict));
+
+        let info_policy = ScanPolicy {
+            fail_on: Severity::Info,
+            ..Default::default()
+        };
+        let mut info_rep = ScanReport::new("info.gguf", Provider::Local);
+        info_rep.findings.push(mk_finding(Severity::Info));
+        info_rep.finalize(1);
+        assert!(info_rep.exceeds_policy(&info_policy));
+        assert!(!info_rep.exceeds_policy(&ScanPolicy {
+            fail_on: Severity::Low,
+            ..Default::default()
+        }));
+
+        assert_eq!("  CRITICAL ".parse::<Severity>().unwrap(), Severity::Critical);
+        assert_eq!("med".parse::<Severity>().unwrap(), Severity::Medium);
     }
 }

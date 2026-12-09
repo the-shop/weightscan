@@ -1,21 +1,26 @@
 use crate::error::{Error, Result};
 use crate::io::build_http_client;
 use crate::model::{Finding, ScanPolicy, Severity, Verdict};
-use crate::repo::hf::{DEFAULT_HF_BASE, HfClient, HfTarget, resolve_hf_token};
+use crate::repo::hf::{
+    DEFAULT_HF_BASE, HfClient, HfTarget, encode_path_segment, resolve_hf_token,
+};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
-use reqwest::header::{AUTHORIZATION, LINK};
+use reqwest::header::{AUTHORIZATION, LINK, LOCATION};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tempfile::NamedTempFile;
 use tokio::sync::{Mutex, Semaphore};
+use url::Url;
 
 const PAGE_LIMIT: usize = 100;
+const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +39,7 @@ impl FromStr for HubSort {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "blended" | "mixed" | "both" => Ok(HubSort::Blended),
             "downloads" | "popularity" | "popular" => Ok(HubSort::Downloads),
             "trending" | "activity" | "trendingscore" => Ok(HubSort::Trending),
@@ -148,6 +153,8 @@ pub struct HubCrawlSummary {
     pub total_candidates: usize,
     pub scanned: usize,
     pub skipped_gated: usize,
+    #[serde(default)]
+    pub gated_partial: usize,
     pub resumed_cached: usize,
     pub errors: usize,
     pub clean: usize,
@@ -158,6 +165,12 @@ pub struct HubCrawlSummary {
     pub total_artifact_bytes: u64,
     pub rule_counts: BTreeMap<String, usize>,
     pub flagged_repos: Vec<HubScanRecord>,
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn parse_next_link(header: &str) -> Option<String> {
@@ -181,16 +194,27 @@ async fn fetch_paginated_feed(
     filter: Option<&str>,
     want: usize,
 ) -> Result<Vec<HubRepoCandidate>> {
+    if want == 0 {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::with_capacity(want);
-    let mut next_url = format!(
-        "{}/api/models?sort={sort_param}&direction=-1&limit={}",
-        base_url.trim_end_matches('/'),
-        want.min(PAGE_LIMIT)
-    );
-    if let Some(f) = filter
-        && !f.trim().is_empty()
+    let origin_url = Url::parse(&format!("{}/api/models", base_url.trim_end_matches('/')))
+        .map_err(|e| Error::Parse {
+            format: "url".into(),
+            message: e.to_string(),
+        })?;
+    let mut next_url = origin_url.clone();
     {
-        next_url.push_str(&format!("&filter={}", f.trim()));
+        let mut qp = next_url.query_pairs_mut();
+        qp.append_pair("sort", sort_param);
+        qp.append_pair("direction", "-1");
+        qp.append_pair("limit", &want.min(PAGE_LIMIT).to_string());
+        if let Some(f) = filter {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() {
+                qp.append_pair("filter", trimmed);
+            }
+        }
     }
 
     let mut pages = 0usize;
@@ -201,11 +225,50 @@ async fn fetch_paginated_feed(
         let mut attempt = 0u32;
         let (items, link_next) = loop {
             attempt += 1;
-            let mut req = client.get(&next_url);
-            if let Some(tok) = token {
-                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-            }
-            let resp = req.send().await?;
+            let mut current_url = next_url.clone();
+            let mut redirects = 0usize;
+            let resp = loop {
+                let mut req = client.get(current_url.clone());
+                if same_origin(&origin_url, &current_url)
+                    && let Some(tok) = token
+                {
+                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let r = req.send().await?;
+                let st = r.status();
+                if st.is_redirection() {
+                    redirects += 1;
+                    if redirects > MAX_REDIRECTS {
+                        return Err(Error::HttpStatus {
+                            status: 310,
+                            url: current_url.to_string(),
+                            body: "too many redirects".into(),
+                        });
+                    }
+                    let loc = r
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| Error::HttpStatus {
+                            status: st.as_u16(),
+                            url: current_url.to_string(),
+                            body: "redirect missing Location header".into(),
+                        })?;
+                    let resolved = current_url.join(loc).map_err(|e| Error::Parse {
+                        format: "url".into(),
+                        message: e.to_string(),
+                    })?;
+                    if !matches!(resolved.scheme(), "http" | "https") {
+                        return Err(Error::Parse {
+                            format: "url".into(),
+                            message: format!("disallowed redirect scheme '{}'", resolved.scheme()),
+                        });
+                    }
+                    current_url = resolved;
+                    continue;
+                }
+                break r;
+            };
             let status = resp.status();
             if (status.as_u16() == 429 || status.is_server_error()) && attempt <= 3 {
                 tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
@@ -215,7 +278,7 @@ async fn fetch_paginated_feed(
                 let body = resp.text().await.unwrap_or_default();
                 return Err(Error::HttpStatus {
                     status: status.as_u16(),
-                    url: next_url.clone(),
+                    url: current_url.to_string(),
                     body: body.chars().take(240).collect(),
                 });
             }
@@ -223,7 +286,9 @@ async fn fetch_paginated_feed(
                 .headers()
                 .get(LINK)
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_next_link);
+                .and_then(parse_next_link)
+                .and_then(|u| current_url.join(&u).ok())
+                .filter(|u| matches!(u.scheme(), "http" | "https"));
             let parsed: Vec<HubRepoCandidate> = resp.json().await?;
             break (parsed, link_hdr);
         };
@@ -249,6 +314,9 @@ async fn fetch_paginated_feed(
 
 /// Discovers top `limit` unique Hugging Face repositories by popularity, activity, or blended.
 pub async fn discover_hub_candidates(opts: &HubCrawlOptions) -> Result<Vec<HubRepoCandidate>> {
+    if opts.limit == 0 {
+        return Ok(Vec::new());
+    }
     let client = build_http_client()?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut combined: Vec<HubRepoCandidate> = Vec::with_capacity(opts.limit);
@@ -305,23 +373,56 @@ pub async fn discover_hub_candidates(opts: &HubCrawlOptions) -> Result<Vec<HubRe
     Ok(combined)
 }
 
+/// Loads valid `HubScanRecord`s from a JSONL file, tolerating truncated/corrupt lines
+/// (including invalid UTF-8 bytes left by a mid-write crash) and deduplicating by `repo_id`.
 fn load_existing_jsonl(path: &Path) -> Result<Vec<HubScanRecord>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let file = fs::File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut records = Vec::new();
-    for line in reader.lines() {
-        let l = line?;
-        if l.trim().is_empty() {
+    let mut reader = BufReader::new(file);
+    let mut records: Vec<HubScanRecord> = Vec::new();
+    let mut index_by_repo: HashMap<String, usize> = HashMap::new();
+    let mut raw_line = Vec::new();
+
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            break;
+        }
+        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+            // Skip corrupt/truncated non-UTF-8 line from an interrupted write
+            continue;
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if let Ok(rec) = serde_json::from_str::<HubScanRecord>(&l) {
-            records.push(rec);
+        if let Ok(rec) = serde_json::from_str::<HubScanRecord>(trimmed) {
+            if let Some(&existing_idx) = index_by_repo.get(&rec.repo_id) {
+                records[existing_idx] = rec;
+            } else {
+                index_by_repo.insert(rec.repo_id.clone(), records.len());
+                records.push(rec);
+            }
         }
     }
     Ok(records)
+}
+
+fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.flush()?;
+    let _ = tmp.as_file().sync_all();
+    tmp.persist(path).map_err(|e| Error::Io(e.error))?;
+    Ok(())
 }
 
 async fn scan_single_with_retries(
@@ -341,9 +442,35 @@ async fn scan_single_with_retries(
     loop {
         attempt += 1;
         let fut = hf.scan_repo(&target, policy, None);
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+        match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), fut).await {
             Ok(Ok((rep, _))) => {
                 let total_artifact_bytes: u64 = rep.artifacts.iter().map(|a| a.size).sum();
+                let has_auth_error = rep.findings.iter().any(|f| f.id == "WS-AUTH-001");
+                let only_card_or_empty = rep.artifacts.iter().all(|a| a.format == "markdown");
+
+                // Do NOT misreport a gated repo whose model/config/template artifacts all returned
+                // 401/403 (leaving only 0 artifacts or a public README.md with no findings) as CLEAN!
+                if has_auth_error && only_card_or_empty && rep.verdict == Verdict::Clean {
+                    return HubScanRecord {
+                        repo_id: cand.id.clone(),
+                        source_feed: cand.source_feed.clone(),
+                        downloads: cand.downloads,
+                        likes: cand.likes,
+                        trending_score: cand.trending_score,
+                        status: "skipped_gated".into(),
+                        revision: rep.revision,
+                        verdict: None,
+                        risk_score: 0,
+                        duration_ms: rep.duration_ms,
+                        bytes_transferred: rep.total_bytes_transferred,
+                        total_artifact_bytes,
+                        artifacts_scanned: rep.artifacts.len(),
+                        findings: rep.findings,
+                        error: Some("gated/auth required (401/403 on model artifacts)".into()),
+                        scanned_at: Utc::now(),
+                    };
+                }
+
                 return HubScanRecord {
                     repo_id: cand.id.clone(),
                     source_feed: cand.source_feed.clone(),
@@ -463,12 +590,15 @@ where
     }
 
     let mut all_records = if opts.resume {
-        // Keep only completed/gated records on resume so previous transient/429 errors retry cleanly
+        // Keep completed records on resume so previous transient/429 errors retry cleanly.
+        // If `skip_gated` is false (user opted into scanning gated repos), also retry prior `skipped_gated`.
         let kept: Vec<HubScanRecord> = load_existing_jsonl(&opts.output_jsonl)?
             .into_iter()
-            .filter(|r| r.status == "scanned" || r.status == "skipped_gated")
+            .filter(|r| {
+                r.status == "scanned" || (opts.skip_gated && r.status == "skipped_gated")
+            })
             .collect();
-        // Rewrite JSONL with only kept non-error records so retries don't duplicate lines
+        // Atomically rewrite JSONL with deduplicated kept records so a crash never wipes prior progress
         let mut clean_buf = String::new();
         for rec in &kept {
             if let Ok(line) = serde_json::to_string(rec) {
@@ -476,7 +606,7 @@ where
                 clean_buf.push('\n');
             }
         }
-        fs::write(&opts.output_jsonl, clean_buf)?;
+        atomic_write_string(&opts.output_jsonl, &clean_buf)?;
         kept
     } else {
         if opts.output_jsonl.exists() {
@@ -509,11 +639,13 @@ where
     let sem = Arc::new(Semaphore::new(opts.concurrency.max(1)));
     let policy = Arc::new(opts.policy.clone());
     let skip_gated = opts.skip_gated;
-    let timeout_secs = opts.repo_timeout_secs;
+    let timeout_secs = opts.repo_timeout_secs.max(1);
 
     let mut handles = Vec::with_capacity(pending.len());
     for cand in pending {
-        let permit = sem.clone().acquire_owned().await.unwrap();
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
         let hf_c = hf.clone();
         let pol_c = policy.clone();
         let writer_c = writer.clone();
@@ -574,12 +706,7 @@ where
     );
 
     if let Some(ref md_path) = opts.summary_md {
-        if let Some(parent) = md_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(md_path, render_summary_markdown(&summary))?;
+        atomic_write_string(md_path, &render_summary_markdown(&summary))?;
     }
 
     Ok(summary)
@@ -596,6 +723,7 @@ fn build_summary(
 ) -> HubCrawlSummary {
     let mut scanned = 0usize;
     let mut skipped_gated = 0usize;
+    let mut gated_partial = 0usize;
     let mut errors = 0usize;
     let mut clean = 0usize;
     let mut advisory = 0usize;
@@ -607,11 +735,14 @@ fn build_summary(
     let mut flagged_repos = Vec::new();
 
     for r in records {
-        total_bytes_transferred += r.bytes_transferred;
-        total_artifact_bytes += r.total_artifact_bytes;
+        total_bytes_transferred = total_bytes_transferred.saturating_add(r.bytes_transferred);
+        total_artifact_bytes = total_artifact_bytes.saturating_add(r.total_artifact_bytes);
         match r.status.as_str() {
             "scanned" => {
                 scanned += 1;
+                if r.findings.iter().any(|f| f.id == "WS-AUTH-001") {
+                    gated_partial += 1;
+                }
                 match r.verdict {
                     Some(Verdict::Clean) => clean += 1,
                     Some(Verdict::Advisory) => advisory += 1,
@@ -640,6 +771,7 @@ fn build_summary(
         b.risk_score
             .cmp(&a.risk_score)
             .then_with(|| b.downloads.cmp(&a.downloads))
+            .then_with(|| a.repo_id.cmp(&b.repo_id))
     });
 
     HubCrawlSummary {
@@ -651,6 +783,7 @@ fn build_summary(
         total_candidates,
         scanned,
         skipped_gated,
+        gated_partial,
         resumed_cached,
         errors,
         clean,
@@ -683,12 +816,51 @@ fn fmt_human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Safely truncates a UTF-8 string to at most `max_chars` Unicode scalar values.
+pub(crate) fn truncate_utf8(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+/// Escapes characters that could break or inject into a GitHub Flavored Markdown table cell.
+pub(crate) fn escape_md_table_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            '|' => out.push_str("\\|"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '`' => out.push_str("\\`"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_md_hf_repo_url(repo_id: &str) -> String {
+    let encoded_segments: Vec<String> = repo_id
+        .split('/')
+        .map(encode_path_segment)
+        .collect();
+    format!("https://huggingface.co/{}", encoded_segments.join("/"))
+}
+
 pub fn render_summary_markdown(s: &HubCrawlSummary) -> String {
-    let saved_pct = if s.total_artifact_bytes > 0 && s.total_bytes_transferred < s.total_artifact_bytes
-    {
-        100.0 * (1.0 - (s.total_bytes_transferred as f64 / s.total_artifact_bytes as f64))
+    let bandwidth_savings = if s.total_artifact_bytes == 0 {
+        "N/A".to_string()
+    } else if s.total_bytes_transferred <= s.total_artifact_bytes {
+        let pct = 100.0 * (1.0 - (s.total_bytes_transferred as f64 / s.total_artifact_bytes as f64));
+        format!("**{pct:.2}% saved**")
     } else {
-        0.0
+        "**0.00% saved**".to_string()
     };
 
     let mut md = String::new();
@@ -698,18 +870,17 @@ pub fn render_summary_markdown(s: &HubCrawlSummary) -> String {
         s.finished_at.to_rfc3339(),
         crate::model::TOOL_VERSION
     ));
+    let filter_display = escape_md_table_cell(s.filter.as_deref().unwrap_or("all"));
     md.push_str(&format!(
         "- **Selection:** top {} models (`sort={:?}`, `filter={}`)\n",
-        s.total_candidates,
-        s.sort,
-        s.filter.as_deref().unwrap_or("all")
+        s.total_candidates, s.sort, filter_display
     ));
     md.push_str(&format!(
-        "- **Duration:** {}s | **Bandwidth:** {} transferred vs {} covered (**{:.2}% saved**)\n\n",
+        "- **Duration:** {}s | **Bandwidth:** {} transferred vs {} covered ({})\n\n",
         s.elapsed_secs,
         fmt_human_bytes(s.total_bytes_transferred),
         fmt_human_bytes(s.total_artifact_bytes),
-        saved_pct
+        bandwidth_savings
     ));
 
     md.push_str("## Verdict Summary\n\n");
@@ -719,12 +890,19 @@ pub fn render_summary_markdown(s: &HubCrawlSummary) -> String {
     md.push_str(&format!("| **SUSPICIOUS** | {} |\n", s.suspicious));
     md.push_str(&format!("| **MALICIOUS** | {} |\n", s.malicious));
     md.push_str(&format!("| Skipped (gated) | {} |\n", s.skipped_gated));
+    if s.gated_partial > 0 {
+        md.push_str(&format!(
+            "| Scanned (partial gated artifacts) | {} |\n",
+            s.gated_partial
+        ));
+    }
     md.push_str(&format!("| Errors | {} |\n\n", s.errors));
 
     if !s.rule_counts.is_empty() {
         md.push_str("## Rule Frequency (Low+)\n\n| Rule ID | Hits |\n| :--- | ---: |\n");
         for (rule, cnt) in &s.rule_counts {
-            md.push_str(&format!("| `{rule}` | {cnt} |\n"));
+            let safe_rule = escape_md_table_cell(rule);
+            md.push_str(&format!("| `{safe_rule}` | {cnt} |\n"));
         }
         md.push('\n');
     }
@@ -745,16 +923,25 @@ pub fn render_summary_markdown(s: &HubCrawlSummary) -> String {
                 .findings
                 .iter()
                 .filter(|f| f.severity >= Severity::Medium)
-                .map(|f| format!("`{}` ({})", f.id, f.severity))
+                .map(|f| {
+                    let id_safe = escape_md_table_cell(&f.id);
+                    format!("`{id_safe}` ({})", f.severity)
+                })
                 .collect();
             let rules_cell = if non_info.is_empty() {
                 "-".into()
+            } else if non_info.len() > 8 {
+                let shown = non_info[..8].join(", ");
+                format!("{shown}, +{} more", non_info.len() - 8)
             } else {
                 non_info.join(", ")
             };
+            let safe_repo_label = escape_md_table_cell(&truncate_utf8(&r.repo_id, 120));
+            let safe_repo_url = encode_md_hf_repo_url(&r.repo_id);
+            let safe_feed = escape_md_table_cell(&r.source_feed);
             md.push_str(&format!(
-                "| [{}](https://huggingface.co/{}) | {} | {} | **{}** | {} | {} |\n",
-                r.repo_id, r.repo_id, r.source_feed, r.downloads, v, r.risk_score, rules_cell
+                "| [{safe_repo_label}]({safe_repo_url}) | {safe_feed} | {} | **{v}** | {} | {rules_cell} |\n",
+                r.downloads, r.risk_score
             ));
         }
     }
@@ -766,6 +953,7 @@ pub fn render_summary_markdown(s: &HubCrawlSummary) -> String {
 mod tests {
     use super::*;
     use crate::fixtures;
+    use crate::model::{Category, Confidence, Location};
     use crate::template::sha256_hex;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -816,7 +1004,10 @@ mod tests {
                             body.len()
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
-                    } else if path == "/api/models/org/clean-model" || path == "/api/models/org/evil-model" {
+                    } else if path == "/api/models/org/clean-model"
+                        || path == "/api/models/org/evil-model"
+                        || path == "/api/models/org/gated-model"
+                    {
                         let body = serde_json::json!({"author":"org","sha":"abc123"}).to_string();
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         let _ = sock.write_all(resp.as_bytes()).await;
@@ -828,9 +1019,25 @@ mod tests {
                         let body = serde_json::json!([{"type":"file","path":"m.gguf","size":evil_b.len(),"lfs":{"oid":sha256_hex(&evil_b),"size":evil_b.len()}}]).to_string();
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path.starts_with("/api/models/org/gated-model/tree/") {
+                        // Public README.md + gated weights returning 403 (exact HF gated repo behavior!)
+                        let body = serde_json::json!([
+                            {"type":"file","path":"README.md","size":16},
+                            {"type":"file","path":"model.safetensors","size":1024}
+                        ])
+                        .to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
                     } else if path.contains("/commits/") {
                         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await;
-                    } else if path.contains("/resolve/main/m.gguf") {
+                    } else if path.contains("/org/gated-model/resolve/") && path.ends_with("/README.md") {
+                        let body = b"# Gated Model\n\n!";
+                        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/16\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else if path.contains("/org/gated-model/resolve/") {
+                        let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 5\r\nConnection: close\r\n\r\ngated").await;
+                    } else if path.contains("/resolve/") && path.ends_with("/m.gguf") {
                         let bytes = if path.contains("evil-model") { &evil_b } else { &clean_b };
                         let total = bytes.len();
                         let range_line = req.lines().find(|l| l.to_ascii_lowercase().starts_with("range:")).unwrap_or("");
@@ -879,9 +1086,73 @@ mod tests {
         assert_eq!(sum.flagged_repos[0].repo_id, "org/evil-model");
         assert!(fs::read_to_string(&md).unwrap().contains("org/evil-model"));
 
-        // Second run with resume=true reuses all 3 cached entries without re-scanning
+        // Corrupt trailing line (truncated JSON + invalid UTF-8 bytes) simulates mid-write crash!
+        {
+            let mut f = OpenOptions::new().append(true).open(&jsonl).unwrap();
+            f.write_all(b"{\"repo_id\":\"org/partial\xff\xfe").unwrap();
+        }
+
+        // Second run with resume=true recovers cleanly from corrupt trailing line and reuses cached entries
         let sum2 = run_hub_crawl(&opts, |_, _, _| {}).await.unwrap();
         assert_eq!(sum2.resumed_cached, 3);
         assert_eq!(sum2.malicious, 1);
+        assert_eq!(sum2.clean, 1);
+        assert_eq!(sum2.skipped_gated, 1);
+
+        // Third run with skip_gated=false attempts org/gated-model: README is public, weights are 403 ->
+        // MUST STILL report as skipped_gated (NOT falsely CLEAN)!
+        let opts_inc = HubCrawlOptions {
+            skip_gated: false,
+            ..opts
+        };
+        let sum3 = run_hub_crawl(&opts_inc, |_, _, _| {}).await.unwrap();
+        assert_eq!(sum3.clean, 1, "gated repo with 403 weights must NOT be counted as clean");
+        assert_eq!(sum3.skipped_gated, 1);
+        assert_eq!(sum3.malicious, 1);
+    }
+
+    #[test]
+    fn markdown_summary_escapes_table_cells_handles_utf8_and_zero_artifact_bytes() {
+        let now = Utc::now();
+        let rec = HubScanRecord {
+            repo_id: "org/evil|repo[1]\n(test)日本語モデル".into(),
+            source_feed: "trend|ing".into(),
+            downloads: 42,
+            likes: 1,
+            trending_score: None,
+            status: "scanned".into(),
+            revision: None,
+            verdict: Some(Verdict::Malicious),
+            risk_score: 90,
+            duration_ms: 10,
+            bytes_transferred: 512,
+            total_artifact_bytes: 0,
+            artifacts_scanned: 0,
+            findings: vec![Finding {
+                id: "WS-TEST|001".into(),
+                severity: Severity::Critical,
+                confidence: Confidence::High,
+                category: Category::TrailingPayload,
+                title: "bad".into(),
+                description: "bad".into(),
+                location: Location::default(),
+                evidence: vec![],
+                remediation: None,
+            }],
+            error: None,
+            scanned_at: now,
+        };
+        let summary = build_summary(now, 1, HubSort::Downloads, Some("a|b".into()), 1, 0, &[rec]);
+        let md = render_summary_markdown(&summary);
+
+        // Zero artifact bytes must show N/A rather than misleading 0.00% saved
+        assert!(md.contains("(N/A)"), "md:\n{md}");
+        // Pipe, brackets, newlines escaped so the Markdown table row stays intact
+        assert!(md.contains(r"org/evil\|repo\[1\] (test)日本語モデル"), "md:\n{md}");
+        assert!(md.contains(r"trend\|ing"), "md:\n{md}");
+        assert!(md.contains(r"`WS-TEST\|001`"), "md:\n{md}");
+        // Multi-byte UTF-8 truncation must never panic
+        let trunc = truncate_utf8("日本語モデル名がとても長いテスト", 8);
+        assert!(trunc.ends_with("..."));
     }
 }

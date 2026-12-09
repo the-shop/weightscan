@@ -18,12 +18,19 @@ fn paint(code: &str, text: &str) -> String {
     }
 }
 
+fn prefix_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
-    if b >= GIB {
+    if b >= TIB {
+        format!("{:.2} TiB", b / TIB)
+    } else if b >= GIB {
         format!("{:.2} GiB", b / GIB)
     } else if b >= MIB {
         format!("{:.2} MiB", b / MIB)
@@ -135,6 +142,11 @@ pub fn print_scan_report(report: &ScanReport) {
         if let Some(ref key) = f.location.key {
             loc_parts.push(format!("key={key}"));
         }
+        if let Some(line) = f.location.line
+            && line >= 1
+        {
+            loc_parts.push(format!("line={line}"));
+        }
         if let Some((s, e)) = f.location.byte_range {
             loc_parts.push(format!("bytes={s}..{e} ({})", format_bytes(e.saturating_sub(s))));
         }
@@ -173,7 +185,7 @@ pub fn print_template_diffs(target: &str, reports: &[TemplateAuditReport]) {
             "\n--- Template #{} (dialect={}, sha256={}..., rendered={}/{}) ---",
             i + 1,
             rep.dialect,
-            &rep.template_sha256[..12],
+            prefix_chars(&rep.template_sha256, 12),
             rep.scenarios_rendered,
             rep.scenarios_rendered + rep.scenarios_failed
         );
@@ -245,7 +257,7 @@ pub fn print_audit_history(
             };
             println!(
                 "  {}  {}  [{}]  {}",
-                &c.id[..c.id.len().min(10)],
+                prefix_chars(&c.id, 10),
                 c.date.format("%Y-%m-%d %H:%M"),
                 authors,
                 c.title
@@ -290,12 +302,14 @@ pub fn print_pull_result(res: &PullResult) {
         println!("Pinned revision: {}", lm.revision);
         for a in &lm.artifacts {
             let lp = a.local_path.as_deref().unwrap_or("(managed by runtime)");
+            let sha_disp = if a.sha256.is_empty() {
+                "(none)".to_string()
+            } else {
+                format!("{}...", prefix_chars(&a.sha256, 12))
+            };
             println!(
-                "  - {} -> {} (sha256={}..., sanitized={})",
-                a.path,
-                lp,
-                &a.sha256[..a.sha256.len().min(12)],
-                a.sanitized
+                "  - {} -> {} (sha256={}, sanitized={})",
+                a.path, lp, sha_disp, a.sanitized
             );
         }
     }
