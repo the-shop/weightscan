@@ -29,6 +29,31 @@ fn high_python_patterns() -> &'static [(&'static str, Regex)] {
     })
 }
 
+fn strip_quoted_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' || c == '"' {
+            let quote = c;
+            out.push(' ');
+            while let Some(inner) = chars.next() {
+                if inner == '\\' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if inner == quote {
+                    break;
+                }
+            }
+        } else if c == '#' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Static security audit of Python files (`modeling_*.py`, etc.) executed under `trust_remote_code=True`.
 pub fn audit_python_source(source: &str, artifact: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -41,8 +66,15 @@ pub fn audit_python_source(source: &str, artifact: &str) -> Vec<Finding> {
             continue;
         }
         let line_no = idx + 1;
+        let code_only = strip_quoted_strings(trimmed);
+        let is_def_line = code_only.trim_start().starts_with("def ");
         for (label, re) in critical_python_patterns() {
-            if re.is_match(trimmed) {
+            if *label == "dynamic eval/exec/compile" {
+                if is_def_line || !re.is_match(&code_only) {
+                    continue;
+                }
+                crit_hits.push(format!("L{line_no} [{label}]: {}", trimmed.chars().take(110).collect::<String>()));
+            } else if re.is_match(trimmed) {
                 crit_hits.push(format!("L{line_no} [{label}]: {}", trimmed.chars().take(110).collect::<String>()));
             }
         }
@@ -113,5 +145,13 @@ mod tests {
 
         let vision = "import io, base64\nfrom PIL import Image\ndef load_img(raw):\n    return Image.open(io.BytesIO(base64.b64decode(raw)))\n";
         assert!(audit_python_source(vision, "media_utils.py").is_empty());
+
+        let benign_eval_refs = "class M:\n    def eval(self):\n        raise RuntimeError(\"requires eval()\")\n";
+        assert!(audit_python_source(benign_eval_refs, "modeling_m.py").is_empty());
+
+        let real_eval = "lines = eval(outputs)['Line']\n";
+        assert!(audit_python_source(real_eval, "modeling_ocr.py")
+            .iter()
+            .any(|x| x.id == "WS-CODE-001" && x.severity == Severity::Critical));
     }
 }

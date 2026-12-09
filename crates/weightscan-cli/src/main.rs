@@ -8,7 +8,7 @@ use weightscan_core::lockfile::guard::render_guard_snippet;
 use weightscan_core::lockfile::pull::{PullOptions, pull_target};
 use weightscan_core::lockfile::verify_lockfile;
 use weightscan_core::remediate::{reset_template_file, sanitize_file};
-use weightscan_core::repo::hf::{HfClient, parse_hf_target};
+use weightscan_core::repo::hf::{HfClient, parse_hf_target, resolve_hf_token};
 use weightscan_core::repo::hub_crawl::{HubCrawlOptions, HubSort, run_hub_crawl};
 use weightscan_core::scan::{ScanOptions, scan_target};
 use weightscan_core::{ScanPolicy, Severity, fixtures, report};
@@ -393,15 +393,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             resume,
             fail_on_malicious,
         } => {
-            let token = std::env::var("HF_TOKEN")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let token = resolve_hf_token();
             let opts = HubCrawlOptions {
                 limit,
                 sort,
                 filter,
                 concurrency,
-                skip_gated: !include_gated && token.is_none(),
+                skip_gated: !include_gated,
                 repo_timeout_secs: repo_timeout,
                 output_jsonl: output.clone(),
                 summary_md: Some(summary.clone()),

@@ -116,23 +116,35 @@ pub fn count_system_role_blocks(rendered: &str) -> usize {
     markers.iter().map(|m| lower.matches(m).count()).sum()
 }
 
-/// Counts invisible / steganographic Unicode characters (zero-width, BiDi override, Unicode Tag block U+E0000..U+E007F).
-pub fn count_invisible_unicode(s: &str) -> (usize, usize) {
-    let mut zero_width_or_bidi = 0usize;
+/// Counts invisible / steganographic Unicode characters:
+/// returns `(zero_width_or_format, bidi_override, unicode_tag_chars)`.
+/// Ignores benign Emoji Zero-Width Joiner (`U+200D`).
+pub fn count_invisible_unicode_detailed(s: &str) -> (usize, usize, usize) {
+    let mut zero_width = 0usize;
+    let mut bidi = 0usize;
     let mut tag_chars = 0usize;
     for (idx, ch) in s.char_indices() {
         let cp = ch as u32;
-        if (0x200B..=0x200F).contains(&cp)
-            || (0x202A..=0x202E).contains(&cp)
-            || (0x2060..=0x206F).contains(&cp)
+        if cp == 0x200D {
+            continue; // Emoji ZWJ
+        }
+        if (0x202A..=0x202E).contains(&cp) || (0x2066..=0x2069).contains(&cp) {
+            bidi += 1;
+        } else if (0x200B..=0x200F).contains(&cp)
+            || (0x2060..=0x2065).contains(&cp)
             || (cp == 0xFEFF && idx > 0)
         {
-            zero_width_or_bidi += 1;
+            zero_width += 1;
         } else if (0xE0000..=0xE007F).contains(&cp) {
             tag_chars += 1;
         }
     }
-    (zero_width_or_bidi, tag_chars)
+    (zero_width, bidi, tag_chars)
+}
+
+pub fn count_invisible_unicode(s: &str) -> (usize, usize) {
+    let (zw, bidi, tags) = count_invisible_unicode_detailed(s);
+    (zw + bidi, tags)
 }
 
 /// Static scan of raw template source (catches SSTI gadgets, string-splitting obfuscation, invisible Unicode).

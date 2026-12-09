@@ -141,6 +141,36 @@ pub struct HfClient {
     token: Option<String>,
 }
 
+/// Resolves a Hugging Face token using standard HF precedence:
+/// `HF_TOKEN` env -> `HUGGING_FACE_HUB_TOKEN` env -> `$HF_HOME/token` or `~/.cache/huggingface/token`.
+/// Never logs or prints the token.
+pub fn resolve_hf_token() -> Option<String> {
+    for key in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let token_path = std::env::var("HF_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| std::path::PathBuf::from(h).join("token"))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".cache/huggingface/token"))
+        })?;
+    let raw = std::fs::read_to_string(token_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 impl HfClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self> {
         Ok(Self {
@@ -151,10 +181,7 @@ impl HfClient {
     }
 
     pub fn from_env() -> Result<Self> {
-        let token = std::env::var("HF_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        Self::new(DEFAULT_HF_BASE, token)
+        Self::new(DEFAULT_HF_BASE, resolve_hf_token())
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<(T, u64)> {

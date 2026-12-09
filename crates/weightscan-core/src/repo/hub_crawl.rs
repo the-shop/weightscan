@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::io::build_http_client;
 use crate::model::{Finding, ScanPolicy, Severity, Verdict};
-use crate::repo::hf::{DEFAULT_HF_BASE, HfClient, HfTarget};
+use crate::repo::hf::{DEFAULT_HF_BASE, HfClient, HfTarget, resolve_hf_token};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, LINK};
@@ -64,9 +64,7 @@ pub struct HubCrawlOptions {
 
 impl Default for HubCrawlOptions {
     fn default() -> Self {
-        let token = std::env::var("HF_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let token = resolve_hf_token();
         let has_token = token.is_some();
         Self {
             limit: 1000,
@@ -366,9 +364,14 @@ async fn scan_single_with_retries(
                 };
             }
             Ok(Err(Error::HttpStatus { status, .. }))
-                if (status == 429 || status >= 500) && attempt <= 3 =>
+                if (status == 429 || status >= 500) && attempt <= 4 =>
             {
-                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+                let backoff = if status == 429 {
+                    (5u64 * attempt as u64).min(30)
+                } else {
+                    2u64.pow(attempt)
+                };
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
                 continue;
             }
             Ok(Err(Error::HttpStatus { status: 401 | 403, .. })) => {
@@ -460,7 +463,21 @@ where
     }
 
     let mut all_records = if opts.resume {
-        load_existing_jsonl(&opts.output_jsonl)?
+        // Keep only completed/gated records on resume so previous transient/429 errors retry cleanly
+        let kept: Vec<HubScanRecord> = load_existing_jsonl(&opts.output_jsonl)?
+            .into_iter()
+            .filter(|r| r.status == "scanned" || r.status == "skipped_gated")
+            .collect();
+        // Rewrite JSONL with only kept non-error records so retries don't duplicate lines
+        let mut clean_buf = String::new();
+        for rec in &kept {
+            if let Ok(line) = serde_json::to_string(rec) {
+                clean_buf.push_str(&line);
+                clean_buf.push('\n');
+            }
+        }
+        fs::write(&opts.output_jsonl, clean_buf)?;
+        kept
     } else {
         if opts.output_jsonl.exists() {
             fs::remove_file(&opts.output_jsonl)?;

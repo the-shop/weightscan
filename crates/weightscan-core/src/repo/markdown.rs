@@ -1,5 +1,5 @@
 use crate::model::{Category, Confidence, Finding, Location, Severity};
-use crate::template::rules::count_invisible_unicode;
+use crate::template::rules::count_invisible_unicode_detailed;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -32,23 +32,40 @@ pub fn audit_markdown_card(content: &str, artifact: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     // 1. Invisible Unicode / BiDi / Tag characters
-    let (zw, tags) = count_invisible_unicode(content);
-    if zw >= 5 || tags > 0 {
+    let (zw, bidi, tags) = count_invisible_unicode_detailed(content);
+    if bidi > 0 || tags > 0 {
         findings.push(Finding {
             id: "WS-MD-002".into(),
             severity: Severity::High,
             confidence: Confidence::High,
             category: Category::PromptInjection,
-            title: format!("Hidden Unicode steganography in model card '{artifact}'"),
+            title: format!("Hidden BiDi / Unicode-Tag steganography in model card '{artifact}'"),
             description: format!(
-                "Model card contains invisible characters (zero_width_or_bidi={zw}, unicode_tag_chars={tags}), a known indirect prompt-injection vector against AI agents."
+                "Model card contains high-risk invisible control characters (bidi={bidi}, unicode_tag_chars={tags}, zero_width={zw}), a known indirect prompt-injection vector against AI agents."
             ),
             location: Location {
                 artifact: Some(artifact.into()),
                 ..Default::default()
             },
-            evidence: vec![format!("zero_width_or_bidi={zw}, unicode_tag_chars={tags}")],
+            evidence: vec![format!("bidi={bidi}, unicode_tag_chars={tags}, zero_width={zw}")],
             remediation: Some("Do not feed this model card into an autonomous agent context.".into()),
+        });
+    } else if zw >= 10 {
+        findings.push(Finding {
+            id: "WS-MD-002".into(),
+            severity: Severity::Low,
+            confidence: Confidence::Low,
+            category: Category::PromptInjection,
+            title: format!("Zero-width characters present in model card '{artifact}'"),
+            description: format!(
+                "Model card contains {zw} zero-width characters (often from rich-text editors, occasionally used to obfuscate text)."
+            ),
+            location: Location {
+                artifact: Some(artifact.into()),
+                ..Default::default()
+            },
+            evidence: vec![format!("zero_width={zw}")],
+            remediation: Some("Review raw markdown if untrusted.".into()),
         });
     }
 
