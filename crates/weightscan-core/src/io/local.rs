@@ -19,7 +19,15 @@ impl FileByteSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
         let file = File::open(&path_buf)?;
-        let file_len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("expected a file, got directory '{}'", path_buf.display()),
+            )
+            .into());
+        }
+        let file_len = meta.len();
         let label = path_buf
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -62,11 +70,12 @@ impl ByteSource for FileByteSource {
             f.seek(SeekFrom::Start(offset))?;
             let mut read_total = 0usize;
             while read_total < to_read {
-                let n = f.read(&mut buf[read_total..])?;
-                if n == 0 {
-                    break;
+                match f.read(&mut buf[read_total..]) {
+                    Ok(0) => break,
+                    Ok(n) => read_total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
                 }
-                read_total += n;
             }
             buf.truncate(read_total);
         }
@@ -94,6 +103,13 @@ mod tests {
         assert_eq!(src.len().await.unwrap(), 16);
         assert_eq!(src.read_range(4, 6).await.unwrap(), b"456789");
         assert_eq!(src.read_range(14, 10).await.unwrap(), b"EF");
+        assert_eq!(src.read_range(16, 10).await.unwrap(), b"");
         assert_eq!(src.bytes_read(), 8);
+    }
+
+    #[test]
+    fn rejects_directory_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(FileByteSource::open(dir.path()).is_err());
     }
 }

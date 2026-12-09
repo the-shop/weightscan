@@ -161,14 +161,19 @@ impl<'a> BufferedReader<'a> {
             });
         }
 
-        let buf_end = self.buf_start + self.buf.len() as u64;
+        let buf_end = self.buf_start.checked_add(self.buf.len() as u64).ok_or_else(|| {
+            Error::Parse {
+                format: "stream".into(),
+                message: "buffer end offset overflow".into(),
+            }
+        })?;
         if self.pos >= self.buf_start && end_needed <= buf_end {
             return Ok(());
         }
 
         // Preserve any unread tail if our read overlaps the existing buffer.
         let mut retained = Vec::new();
-        let fetch_from = if self.pos >= self.buf_start && self.pos < buf_end {
+        let mut fetch_from = if self.pos >= self.buf_start && self.pos < buf_end {
             let local_off = (self.pos - self.buf_start) as usize;
             retained.extend_from_slice(&self.buf[local_off..]);
             buf_end
@@ -176,30 +181,49 @@ impl<'a> BufferedReader<'a> {
             self.pos
         };
 
-        let missing = (end_needed - fetch_from) as usize;
-        let max_fetchable = (self.max_bytes.min(self.total_len) - fetch_from) as usize;
-        let want = missing.max(self.chunk_size).min(max_fetchable);
+        let cap_end = self.max_bytes.min(self.total_len);
+        while retained.len() < needed {
+            let missing = needed - retained.len();
+            let max_fetchable = usize::try_from(cap_end.saturating_sub(fetch_from))
+                .unwrap_or(usize::MAX);
+            let want = missing.max(self.chunk_size).min(max_fetchable);
+            if want == 0 {
+                return Err(Error::Parse {
+                    format: "stream".into(),
+                    message: format!(
+                        "short read from '{}': needed {missing} bytes at {fetch_from}, got 0",
+                        self.source.label()
+                    ),
+                });
+            }
 
-        let fetched = self.source.read_range(fetch_from, want).await?;
-        if fetched.len() < missing {
-            return Err(Error::Parse {
-                format: "stream".into(),
-                message: format!(
-                    "short read from '{}': needed {missing} bytes at {fetch_from}, got {}",
-                    self.source.label(),
-                    fetched.len()
-                ),
-            });
+            let fetched = self.source.read_range(fetch_from, want).await?;
+            if fetched.is_empty() {
+                return Err(Error::Parse {
+                    format: "stream".into(),
+                    message: format!(
+                        "short read from '{}': needed {missing} bytes at {fetch_from}, got 0",
+                        self.source.label()
+                    ),
+                });
+            }
+
+            fetch_from = fetch_from.checked_add(fetched.len() as u64).ok_or_else(|| {
+                Error::Parse {
+                    format: "stream".into(),
+                    message: "offset overflow during buffered fetch".into(),
+                }
+            })?;
+            retained.extend_from_slice(&fetched);
+
+            // Grow adaptive chunk size up to 4 MiB for large vocab headers.
+            if self.chunk_size < 4 * 1024 * 1024 {
+                self.chunk_size = (self.chunk_size * 2).min(4 * 1024 * 1024);
+            }
         }
 
-        retained.extend_from_slice(&fetched);
         self.buf_start = self.pos;
         self.buf = retained;
-
-        // Grow adaptive chunk size up to 4 MiB for large vocab headers.
-        if self.chunk_size < 4 * 1024 * 1024 {
-            self.chunk_size = (self.chunk_size * 2).min(4 * 1024 * 1024);
-        }
         Ok(())
     }
 
@@ -251,5 +275,54 @@ mod tests {
         assert_eq!(reader.read_u32_le().await.unwrap(), 42);
         reader.skip(500_000 - 4).unwrap();
         assert_eq!(reader.read_u64_le().await.unwrap(), 0xDEAD_BEEF_CAFE_BABE);
+    }
+
+    struct ChunkedByteSource {
+        data: Vec<u8>,
+        max_per_read: usize,
+        bytes_read: AtomicU64,
+    }
+
+    #[async_trait]
+    impl ByteSource for ChunkedByteSource {
+        fn label(&self) -> &str {
+            "chunked"
+        }
+
+        async fn len(&self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        async fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+            if len == 0 || offset >= self.data.len() as u64 {
+                return Ok(Vec::new());
+            }
+            let start = offset as usize;
+            let capped = len.min(self.max_per_read);
+            let end = start.saturating_add(capped).min(self.data.len());
+            let out = self.data[start..end].to_vec();
+            self.bytes_read
+                .fetch_add(out.len() as u64, Ordering::Relaxed);
+            Ok(out)
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_reader_handles_valid_short_reads_in_loop() {
+        let data: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let src = ChunkedByteSource {
+            data: data.clone(),
+            max_per_read: 7,
+            bytes_read: AtomicU64::new(0),
+        };
+        let mut reader = BufferedReader::new(&src, 4096).await.unwrap();
+        let out = reader.read_exact(200).await.unwrap();
+        assert_eq!(out, &data[..200]);
+        let rest = reader.read_exact(100).await.unwrap();
+        assert_eq!(rest, &data[200..300]);
     }
 }

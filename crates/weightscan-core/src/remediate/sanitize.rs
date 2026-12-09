@@ -1,14 +1,14 @@
 use crate::error::{Error, Result};
 use crate::formats::{gguf, safetensors};
-use crate::io::FileByteSource;
+use crate::io::{ByteSource, FileByteSource};
+use crate::model::{Category, Severity};
 use crate::remediate::reset_template::rewrite_gguf_streaming;
 use crate::remediate::{
-    RemediationReport, commit_temp_file, make_sibling_temp, resolve_output_path,
+    RemediationReport, commit_named_temp_file, make_sibling_named_temp, resolve_output_path,
     stream_copy_slice_hashed,
 };
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 
 /// Safely truncates trailing EOF bytes from a local GGUF or SafeTensors file,
@@ -28,9 +28,10 @@ pub async fn sanitize_file(
         .unwrap_or_default();
 
     let src = FileByteSource::open(input)?;
-    let magic = crate::io::ByteSource::read_range(&src, 0, 4).await?;
+    let file_len = src.len().await?;
+    let magic = src.read_range(0, 9).await?;
 
-    if lower.ends_with(".gguf") || magic.as_slice() == gguf::GGUF_MAGIC {
+    if lower.ends_with(".gguf") || magic.starts_with(gguf::GGUF_MAGIC) {
         if reset_template {
             return rewrite_gguf_streaming(
                 input,
@@ -56,7 +57,7 @@ pub async fn sanitize_file(
             )));
         }
 
-        let (temp_path, mut dst) = make_sibling_temp(&out_path)?;
+        let mut temp = make_sibling_named_temp(&out_path)?;
         let mut src_file = File::open(input)?;
         let mut whole_hasher = Sha256::new();
 
@@ -65,7 +66,7 @@ pub async fn sanitize_file(
             &mut src_file,
             0,
             info.tensor_data_start,
-            &mut dst,
+            temp.as_file_mut(),
             &mut whole_hasher,
         )?;
         // Copy tensor bytes up to expected_eof and capture exact tensor SHA-256
@@ -74,13 +75,11 @@ pub async fn sanitize_file(
             &mut src_file,
             info.tensor_data_start,
             tensor_len,
-            &mut dst,
+            temp.as_file_mut(),
             &mut whole_hasher,
         )?;
-        dst.flush()?;
-        drop(dst);
 
-        commit_temp_file(&temp_path, &out_path, is_in_place)?;
+        commit_named_temp_file(temp, &out_path, is_in_place)?;
 
         return Ok(RemediationReport {
             input_path: input.to_path_buf(),
@@ -94,7 +93,16 @@ pub async fn sanitize_file(
         });
     }
 
-    if lower.ends_with(".safetensors") {
+    let looks_like_safetensors = lower.ends_with(".safetensors")
+        || (magic.len() >= 9
+            && magic[8] == b'{'
+            && {
+                let hdr_len = u64::from_le_bytes(magic[0..8].try_into().unwrap());
+                let max_hdr = max_header_bytes.min(100 * 1024 * 1024);
+                (2..=max_hdr).contains(&hdr_len) && 8u64.saturating_add(hdr_len) <= file_len
+            });
+
+    if looks_like_safetensors {
         if reset_template {
             return Err(Error::Remediation(
                 "--reset-template is not applicable to SafeTensors files (use tokenizer_config.json or a GGUF file)"
@@ -108,8 +116,17 @@ pub async fn sanitize_file(
                 info.file_size, info.expected_eof
             )));
         }
+        if info
+            .findings
+            .iter()
+            .any(|f| f.category == Category::IntegrityMismatch && f.severity >= Severity::High)
+        {
+            return Err(Error::Remediation(
+                "refusing to sanitize SafeTensors with corrupted/overflowing tensor offsets".into(),
+            ));
+        }
 
-        let (temp_path, mut dst) = make_sibling_temp(&out_path)?;
+        let mut temp = make_sibling_named_temp(&out_path)?;
         let mut src_file = File::open(input)?;
         let mut whole_hasher = Sha256::new();
 
@@ -117,7 +134,7 @@ pub async fn sanitize_file(
             &mut src_file,
             0,
             info.data_start,
-            &mut dst,
+            temp.as_file_mut(),
             &mut whole_hasher,
         )?;
         let tensor_len = info.expected_eof.saturating_sub(info.data_start);
@@ -125,13 +142,11 @@ pub async fn sanitize_file(
             &mut src_file,
             info.data_start,
             tensor_len,
-            &mut dst,
+            temp.as_file_mut(),
             &mut whole_hasher,
         )?;
-        dst.flush()?;
-        drop(dst);
 
-        commit_temp_file(&temp_path, &out_path, is_in_place)?;
+        commit_named_temp_file(temp, &out_path, is_in_place)?;
 
         return Ok(RemediationReport {
             input_path: input.to_path_buf(),

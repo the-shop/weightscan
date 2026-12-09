@@ -77,19 +77,34 @@ pub fn analyze_payload(data: &[u8]) -> CarvingSummary {
         });
     }
 
-    // 3. Mach-O binary at slice start (avoids random 4-byte false positives mid-blob).
-    if data.len() >= 16 {
-        let m = &data[..4];
-        if m == [0xCF, 0xFA, 0xED, 0xFE]
+    // 3. Mach-O binary (thin 32/64-bit or Universal/Fat) at first non-zero offset
+    // (avoids random 4-byte false positives mid-blob while catching zero-padded payloads).
+    let first_nz = data.iter().position(|&b| b != 0).unwrap_or(data.len());
+    if let Some(macho_tail) = data.get(first_nz..)
+        && macho_tail.len() >= 16
+    {
+        let m = &macho_tail[..4];
+        let is_thin_macho = m == [0xCF, 0xFA, 0xED, 0xFE]
             || m == [0xCE, 0xFA, 0xED, 0xFE]
             || m == [0xFE, 0xED, 0xFA, 0xCF]
-            || m == [0xFE, 0xED, 0xFA, 0xCE]
-        {
+            || m == [0xFE, 0xED, 0xFA, 0xCE];
+        let is_fat_macho = m == [0xCA, 0xFE, 0xBA, 0xBE]
+            && (1..=16).contains(&u32::from_be_bytes([
+                macho_tail[4],
+                macho_tail[5],
+                macho_tail[6],
+                macho_tail[7],
+            ]));
+        if is_thin_macho || is_fat_macho {
             has_executable_magic = true;
             signatures.push(CarvedSignature {
-                kind: "Mach-O Executable".into(),
-                offset: 0,
-                snippet: preview_hex(&data[..16]),
+                kind: if is_fat_macho {
+                    "Mach-O Universal/Fat Executable".into()
+                } else {
+                    "Mach-O Executable".into()
+                },
+                offset: first_nz,
+                snippet: preview_hex(&macho_tail[..16]),
             });
         }
     }
@@ -110,40 +125,52 @@ pub fn analyze_payload(data: &[u8]) -> CarvingSummary {
             });
         }
     }
-    if data.len() >= 10 && data[0] == 0x1F && data[1] == 0x8B && data[2] == 0x08 {
+    if let Some(gz_tail) = data.get(first_nz..)
+        && gz_tail.len() >= 10
+        && gz_tail[0] == 0x1F
+        && gz_tail[1] == 0x8B
+        && gz_tail[2] == 0x08
+        && (gz_tail[3] & 0xE0) == 0
+    {
         has_archive_magic = true;
         signatures.push(CarvedSignature {
             kind: "Gzip Stream".into(),
-            offset: 0,
-            snippet: preview_hex(&data[..10]),
+            offset: first_nz,
+            snippet: preview_hex(&gz_tail[..10]),
         });
     }
 
-    // 5. Script & malware IOC string carving (case-insensitive on lossy UTF-8).
-    let text_lower = String::from_utf8_lossy(data).to_ascii_lowercase();
-    let ioc_patterns: &[(&str, &str)] = &[
-        ("Shell Script Shebang", "#!/bin/"),
-        ("Env Script Shebang", "#!/usr/bin/env"),
-        ("PowerShell Execution", "powershell"),
-        ("PowerShell IEX", "invoke-expression"),
-        ("PowerShell Encoded", "-encodedcommand"),
-        ("Windows Shell Execution", "cmd.exe"),
-        ("Base64 Decode Call", "frombase64string"),
-        ("Curl Pipe/Download", "curl "),
-        ("Wget Download", "wget "),
-        ("Crypto Miner Indicator", "xmrig"),
-        ("Stratum Mining Pool", "stratum+tcp://"),
-        ("Tor Hidden Service (.onion)", ".onion"),
-        ("Reverse Shell Indicator", "/dev/tcp/"),
+    // 5. Script & malware IOC string carving directly on raw bytes (ASCII case-insensitive).
+    // Searching raw bytes avoids UTF-8 char-boundary slicing panics and preserves exact byte offsets.
+    let ioc_patterns: &[(&str, &[u8])] = &[
+        ("Shell Script Shebang", b"#!/bin/"),
+        ("Env Script Shebang", b"#!/usr/bin/env"),
+        ("PowerShell Execution", b"powershell"),
+        ("PowerShell IEX", b"invoke-expression"),
+        ("PowerShell Encoded", b"-encodedcommand"),
+        ("Windows Shell Execution", b"cmd.exe"),
+        ("Base64 Decode Call", b"frombase64string"),
+        ("Curl Pipe/Download", b"curl "),
+        ("Wget Download", b"wget "),
+        ("Crypto Miner Indicator", b"xmrig"),
+        ("Stratum Mining Pool", b"stratum+tcp://"),
+        ("Tor Hidden Service (.onion)", b".onion"),
+        ("Reverse Shell Indicator", b"/dev/tcp/"),
     ];
     for (kind, needle) in ioc_patterns {
-        if let Some(off) = text_lower.find(needle) {
+        if let Some(off) = find_subslice_ascii_nocase(data, needle) {
             has_script_or_ioc = true;
             let start = off.saturating_sub(12);
-            let end = (off + needle.len() + 24).min(text_lower.len());
-            let snippet: String = text_lower[start..end]
-                .chars()
-                .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '.' })
+            let end = off.saturating_add(needle.len()).saturating_add(24).min(data.len());
+            let snippet: String = data[start..end]
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii_graphic() || b == b' ' {
+                        (b as char).to_ascii_lowercase()
+                    } else {
+                        '.'
+                    }
+                })
                 .collect();
             signatures.push(CarvedSignature {
                 kind: (*kind).into(),
@@ -176,11 +203,13 @@ fn find_pe_header(data: &[u8]) -> Option<usize> {
                 data[i + 62],
                 data[i + 63],
             ]) as usize;
-            if (64..=4096).contains(&e_lfanew) {
-                let pe_off = i.saturating_add(e_lfanew);
-                if pe_off + 4 <= data.len() && &data[pe_off..pe_off + 4] == b"PE\0\0" {
-                    return Some(i);
-                }
+            if (64..=65536).contains(&e_lfanew)
+                && let Some(pe_off) = i.checked_add(e_lfanew)
+                && let Some(pe_end) = pe_off.checked_add(4)
+                && pe_end <= data.len()
+                && &data[pe_off..pe_end] == b"PE\0\0"
+            {
+                return Some(i);
             }
         }
     }
@@ -208,6 +237,27 @@ pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_subslice_ascii_nocase(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let max_i = haystack.len() - needle_lower.len();
+    for i in 0..=max_i {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + needle_lower.len()]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn preview_hex(bytes: &[u8]) -> String {
@@ -250,5 +300,39 @@ mod tests {
             .collect();
         let e = shannon_entropy(&data);
         assert!(e > 7.5, "entropy={e}");
+    }
+
+    #[test]
+    fn binary_and_multibyte_utf8_around_ioc_does_not_panic_and_reports_exact_offset() {
+        // Previously panicked due to slicing String::from_utf8_lossy on non-char boundaries
+        // when invalid UTF-8 bytes (0xFF -> 3-byte U+FFFD) preceded or followed an IOC needle.
+        let mut blob = vec![0xFFu8; 17];
+        blob.extend_from_slice(b"PoWeRsHeLl -c whoami");
+        blob.extend_from_slice(&[0xFE, 0xFF, 0x80, 0xC3, 0xA9, 0xF0, 0x9F, 0x92, 0xA9]);
+        let r = analyze_payload(&blob);
+        assert!(r.has_script_or_ioc);
+        let sig = r
+            .signatures
+            .iter()
+            .find(|s| s.kind == "PowerShell Execution")
+            .expect("expected PowerShell IOC");
+        assert_eq!(sig.offset, 17);
+        assert!(sig.snippet.contains("powershell"));
+    }
+
+    #[test]
+    fn detects_zero_padded_fat_macho_and_rejects_java_class_false_positive() {
+        let mut fat = vec![0u8; 8];
+        fat.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02]);
+        fat.extend_from_slice(&[0u8; 16]);
+        let r = analyze_payload(&fat);
+        assert!(r.has_executable_magic);
+        assert_eq!(r.signatures[0].offset, 8);
+
+        // Java class file: CAFEBABE + minor 0 + major 52 (0x0034) -> nfat_arch = 52 > 16 -> not Mach-O
+        let mut java = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x34];
+        java.extend_from_slice(&[0u8; 16]);
+        let rj = analyze_payload(&java);
+        assert!(!rj.has_executable_magic);
     }
 }
