@@ -64,9 +64,6 @@ fn artifact_matches_drifted_path(artifact: &str, drifted_norm_paths: &[String]) 
     if art_norm.is_empty() {
         return false;
     }
-    if art_norm.ends_with(".gguf") {
-        return true;
-    }
     let is_bare_filename = !art_norm.contains('/');
     drifted_norm_paths
         .iter()
@@ -666,6 +663,50 @@ mod tests {
             rep_multi.findings.is_empty(),
             "edit <24h after latest weight commit must not flag drift: {:?}",
             rep_multi.findings
+        );
+    }
+
+    #[test]
+    fn day0_gguf_finding_plus_later_clean_readme_does_not_falsely_fire_drift_001() {
+        let files = vec![
+            RepoFileMeta {
+                path: "model.gguf".into(),
+                size: 500_000_000,
+                is_lfs: true,
+                sha256: None,
+                last_commit_id: Some("c1".into()),
+                last_commit_date: Some(ts("2026-01-01T00:00:00Z")),
+                last_commit_title: Some("Upload GGUF".into()),
+            },
+            RepoFileMeta {
+                path: "README.md".into(),
+                size: 2_000,
+                is_lfs: false,
+                sha256: None,
+                last_commit_id: Some("c2".into()),
+                last_commit_date: Some(ts("2026-01-05T00:00:00Z")),
+                last_commit_title: Some("Fix typo".into()),
+            },
+        ];
+        let gguf_finding = Finding {
+            id: "WS-TMPL-001".into(),
+            severity: Severity::Critical,
+            confidence: Confidence::High,
+            category: Category::TemplateHijack,
+            title: "injected shell".into(),
+            description: "desc".into(),
+            location: Location {
+                artifact: Some("model.gguf".into()),
+                ..Default::default()
+            },
+            evidence: vec![],
+            remediation: None,
+        };
+        let rep = analyze_commit_drift("org/gguf-repo", Some("org"), &files, &[], &[gguf_finding]);
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(
+            rep.findings[0].id, "WS-DRIFT-003",
+            "Day-0 GGUF finding must not blame unrelated Day-5 README edit for WS-DRIFT-001"
         );
     }
 }

@@ -175,10 +175,3 @@ pub(crate) fn make_sibling_named_temp(final_path: &Path) -> Result<NamedTempFile
         .tempfile_in(parent)?;
     Ok(temp)
 }
-
-/// Backward-compatible wrapper returning `(PathBuf, File)` with a unique `O_EXCL` temp file.
-pub(crate) fn make_sibling_temp(final_path: &Path) -> Result<(PathBuf, File)> {
-    let named = make_sibling_named_temp(final_path)?;
-    let (file, path) = named.keep().map_err(|e| Error::Io(e.error))?;
-    Ok((path, file))
-}

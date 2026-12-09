@@ -412,16 +412,40 @@ impl HfClient {
                 continue;
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let mut err_buf = Vec::new();
+                let mut resp = resp;
+                while err_buf.len() < 8192 {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let take = (8192 - err_buf.len()).min(chunk.len());
+                            err_buf.extend_from_slice(&chunk[..take]);
+                        }
+                        _ => break,
+                    }
+                }
+                let body = String::from_utf8_lossy(&err_buf);
                 return Err(Error::HttpStatus {
                     status: status.as_u16(),
                     url: current_url.to_string(),
                     body: body.chars().take(240).collect(),
                 });
             }
-            let bytes = resp.bytes().await?;
-            let n = bytes.len() as u64;
-            let parsed: T = serde_json::from_slice(&bytes)?;
+            const MAX_API_JSON_BYTES: usize = 32 * 1024 * 1024;
+            let mut buf = Vec::new();
+            let mut resp = resp;
+            while let Some(chunk) = resp.chunk().await? {
+                if buf.len().saturating_add(chunk.len()) > MAX_API_JSON_BYTES {
+                    return Err(Error::Parse {
+                        format: "hf-api-json".into(),
+                        message: format!(
+                            "API response from {current_url} exceeded {MAX_API_JSON_BYTES} bytes"
+                        ),
+                    });
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let n = buf.len() as u64;
+            let parsed: T = serde_json::from_slice(&buf)?;
             return Ok((parsed, n));
         }
 
