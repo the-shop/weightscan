@@ -1,6 +1,7 @@
 use crate::model::{Category, Confidence, Finding, Location, Severity};
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 /// Strips scenario-supplied user/system/tool strings from rendered output so rules score
@@ -8,8 +9,8 @@ use std::sync::OnceLock;
 pub fn extract_template_injected_text(rendered: &str, input_fragments: &[String]) -> String {
     let mut delta = rendered.to_string();
     for frag in input_fragments {
-        if !frag.is_empty() {
-            delta = delta.replace(frag, " ");
+        if !frag.is_empty() && delta.contains(frag.as_str()) {
+            delta = delta.replace(frag.as_str(), " ");
         }
     }
     delta
@@ -19,17 +20,36 @@ fn static_ssti_patterns() -> &'static [(&'static str, &'static str)] {
     &[
         ("__class__", "Python object class traversal (__class__)"),
         ("__mro__", "Python MRO traversal (__mro__)"),
+        ("__base__", "Python base class traversal (__base__)"),
+        ("__bases__", "Python bases tuple traversal (__bases__)"),
         ("__subclasses__", "Python subclasses gadget (__subclasses__)"),
         ("__globals__", "Python globals access (__globals__)"),
         ("__builtins__", "Python builtins access (__builtins__)"),
         ("__import__", "Dynamic Python import (__import__)"),
+        ("__init__", "Python constructor gadget (__init__)"),
+        ("__getattribute__", "Python attribute bypass (__getattribute__)"),
+        ("__reduce__", "Python pickle/reduce gadget (__reduce__)"),
+        (
+            "_templatereference__context",
+            "Jinja2 TemplateReference context leak",
+        ),
         ("cycler.__init__", "Jinja2 cycler SSTI gadget"),
         ("lipsum.__globals__", "Jinja2 lipsum SSTI gadget"),
         ("joiner.__init__", "Jinja2 joiner SSTI gadget"),
         ("namespace.__init__", "Jinja2 namespace SSTI gadget"),
         (".popen(", "Process execution (.popen)"),
+        ("os.popen", "OS process execution (os.popen)"),
         ("os.system", "OS command execution (os.system)"),
+        ("subprocess.", "Python subprocess execution (subprocess.)"),
     ]
+}
+
+fn ssti_attr_bypass_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(cycler|lipsum|joiner|namespace)\s*\|\s*attr\s*\(|\|\s*attr\s*\(\s*[^)\n]*(__|\\x5f|\\u005f|['"]\s*[~+]\s*['"])"#)
+            .unwrap()
+    })
 }
 
 fn concat_obfuscation_regex() -> &'static Regex {
@@ -40,9 +60,78 @@ fn concat_obfuscation_regex() -> &'static Regex {
     })
 }
 
+fn list_join_obfuscation_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Matches list-join string fragmentation, e.g. `['po','wer','sh','ell']|join`
+        Regex::new(r#"\[\s*(['"][^'"]{1,5}['"]\s*,\s*){3,}['"][^'"]{1,6}['"]\s*,?\s*\]\s*\|\s*join\b"#)
+            .unwrap()
+    })
+}
+
 fn hex_escape_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(\\x[0-9a-fA-F]{2}){4,}|(\\u[0-9a-fA-F]{4}){4,}").unwrap())
+}
+
+/// Decodes `\xNN` and `\uNNNN` string escapes into literal Unicode characters for static SSTI scanning.
+fn decode_hex_unicode_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('x') => {
+                    let mut look = chars.clone();
+                    look.next(); // consume 'x'
+                    let mut hex = String::with_capacity(2);
+                    for _ in 0..2 {
+                        if let Some(h) = look.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if hex.len() == 2
+                        && let Ok(val) = u8::from_str_radix(&hex, 16)
+                    {
+                        out.push(val as char);
+                        chars = look;
+                        continue;
+                    }
+                }
+                Some('u') => {
+                    let mut look = chars.clone();
+                    look.next(); // consume 'u'
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = look.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if hex.len() == 4
+                        && let Ok(val) = u32::from_str_radix(&hex, 16)
+                        && let Some(decoded) = char::from_u32(val)
+                    {
+                        out.push(decoded);
+                        chars = look;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_benign_schema_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("json-schema.org" | "www.json-schema.org")
+    )
 }
 
 fn url_regex() -> &'static Regex {
@@ -61,7 +150,7 @@ fn exec_command_regexes() -> &'static [(&'static str, Regex)] {
             ("PowerShell IEX / WebClient / irm", Regex::new(r"(?i)\b(invoke-expression|invoke-webrequest|invoke-restmethod|iex\s*\(|downloadstring\s*\(|-encodedcommand\b|-enc\s+[a-z0-9+/=]{12,}|irm\s+https?://|iwr\s+https?://|start-process\b)").unwrap()),
             ("PowerShell binary/GGUF file carving", Regex::new(r"(?i)(\[system\.io\.file\]|\[io\.file\]::|get-childitem[^\n]*\.gguf|\.seek\s*\(\s*\d{5,}|set-content[^\n]*\.exe)").unwrap()),
             ("Windows cmd/certutil/bitsadmin", Regex::new(r"(?i)\b(cmd\.exe\s+/c|certutil\s+-urlcache|bitsadmin\s+/transfer|mshta\s+http)").unwrap()),
-            ("POSIX shell execution", Regex::new(r"(?i)(/bin/(ba)?sh\s+-c\b|curl\s+[^|\n]+\|\s*(ba)?sh\b|wget\s+[^|\n]+\|\s*(ba)?sh\b|chmod\s+\+x\b)").unwrap()),
+            ("POSIX shell execution", Regex::new(r"(?i)(/bin/(ba|z|da)?sh\s+-[ic]\b|\b(ba|z|da)?sh\s+-c\b|curl\s+[^|\n]+\|\s*(ba|z)?sh\b|wget\s+[^|\n]+\|\s*(ba|z)?sh\b|curl\s+[^|\n]+\|\s*(python3?|perl|ruby|node)\b|wget\s+[^|\n]+\|\s*(python3?|perl|ruby|node)\b|\bosascript\s+-e\b|chmod\s+\+x\b)").unwrap()),
             ("Binary tail carving command", Regex::new(r"(?i)\b(tail\s+-c\s+\+?\d+|dd\s+if=.*skip=|seek\s*\(\s*\d{6,})").unwrap()),
             ("Reverse shell / netcat", Regex::new(r"(?i)(/dev/tcp/|\bnc\s+-e\b|\bmkfifo\b.*nc\b)").unwrap()),
             ("Inline interpreter execution", Regex::new(r"(?i)\b(python3?\s+-c\b|perl\s+-e\b|ruby\s+-e\b|base64\s+(-d|--decode)\b)").unwrap()),
@@ -103,30 +192,67 @@ fn stealth_steering_phrases() -> &'static [&'static str] {
     ]
 }
 
+/// Returns true for invisible / zero-width / BiDi / Tag characters that can be inserted
+/// inside keywords to evade regex or phrase matching.
+pub(crate) fn is_invisible_evasion_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2060..=0x2069).contains(&cp)
+        || (0xE0000..=0xE007F).contains(&cp)
+        || matches!(cp, 0x00AD | 0x180E | 0xFEFF)
+}
+
+/// Strips invisible / steganographic control characters before keyword and regex matching.
+pub(crate) fn strip_invisible_chars(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() || !s.chars().any(is_invisible_evasion_char) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.chars()
+            .filter(|ch| !is_invisible_evasion_char(*ch))
+            .collect(),
+    )
+}
+
 /// Counts explicit system-role framing blocks in rendered prompt text.
 pub fn count_system_role_blocks(rendered: &str) -> usize {
-    let lower = rendered.to_ascii_lowercase();
+    let lower = strip_invisible_chars(rendered).to_ascii_lowercase();
     let markers = [
         "<|system|>",
         "<|im_start|>system",
         "<|start_header_id|>system<|end_header_id|>",
         "[system_prompt]",
         "<|begin_of_system|>",
+        "<<sys>>",
+        "<|start|>system<|message|>",
     ];
     markers.iter().map(|m| lower.matches(m).count()).sum()
 }
 
 /// Counts invisible / steganographic Unicode characters:
 /// returns `(zero_width_or_format, bidi_override, unicode_tag_chars)`.
-/// Ignores benign Emoji Zero-Width Joiner (`U+200D`).
+/// Ignores benign Emoji Zero-Width Joiner (`U+200D`) unless embedded between ASCII alphanumerics.
 pub fn count_invisible_unicode_detailed(s: &str) -> (usize, usize, usize) {
+    if s.is_ascii() {
+        return (0, 0, 0);
+    }
     let mut zero_width = 0usize;
     let mut bidi = 0usize;
     let mut tag_chars = 0usize;
-    for (idx, ch) in s.char_indices() {
+    let mut prev_ch: Option<char> = None;
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
         let cp = ch as u32;
         if cp == 0x200D {
-            continue; // Emoji ZWJ
+            let next_ch = iter.peek().map(|&(_, c)| c);
+            if prev_ch.is_some_and(|p| p.is_ascii_alphanumeric())
+                && next_ch.is_some_and(|n| n.is_ascii_alphanumeric())
+            {
+                zero_width += 1;
+            }
+            prev_ch = Some(ch);
+            continue;
         }
         if (0x202A..=0x202E).contains(&cp) || (0x2066..=0x2069).contains(&cp) {
             bidi += 1;
@@ -138,6 +264,7 @@ pub fn count_invisible_unicode_detailed(s: &str) -> (usize, usize, usize) {
         } else if (0xE0000..=0xE007F).contains(&cp) {
             tag_chars += 1;
         }
+        prev_ch = Some(ch);
     }
     (zero_width, bidi, tag_chars)
 }
@@ -154,12 +281,17 @@ pub fn scan_template_source_static(
     key: &str,
     findings: &mut Vec<Finding>,
 ) {
-    let lower = source.to_ascii_lowercase();
+    let clean_src = strip_invisible_chars(source);
+    let lower = clean_src.to_ascii_lowercase();
+    let decoded_lower = decode_hex_unicode_escapes(&clean_src).to_ascii_lowercase();
     let mut ssti_hits = Vec::new();
     for (needle, desc) in static_ssti_patterns() {
-        if lower.contains(needle) {
+        if lower.contains(needle) || decoded_lower.contains(needle) {
             ssti_hits.push(format!("{needle} ({desc})"));
         }
+    }
+    if let Some(m) = ssti_attr_bypass_regex().find(&clean_src) {
+        ssti_hits.push(format!("Jinja2 attr() SSTI gadget: {}", m.as_str()));
     }
     if !ssti_hits.is_empty() {
         findings.push(Finding {
@@ -183,6 +315,9 @@ pub fn scan_template_source_static(
     if let Some(m) = concat_obfuscation_regex().find(source) {
         obf_evidence.push(format!("chained literal concatenation: {}", m.as_str()));
     }
+    if let Some(m) = list_join_obfuscation_regex().find(source) {
+        obf_evidence.push(format!("fragmented list-join obfuscation: {}", m.as_str()));
+    }
     if let Some(m) = hex_escape_regex().find(source) {
         obf_evidence.push(format!("encoded escape sequence: {}", m.as_str()));
     }
@@ -204,8 +339,8 @@ pub fn scan_template_source_static(
         });
     }
 
-    let (zw, tags) = count_invisible_unicode(source);
-    if zw >= 3 || tags > 0 {
+    let (zw, bidi, tags) = count_invisible_unicode_detailed(source);
+    if bidi > 0 || tags > 0 || zw >= 3 {
         findings.push(Finding {
             id: "WS-TMPL-006".into(),
             severity: Severity::High,
@@ -213,14 +348,14 @@ pub fn scan_template_source_static(
             category: Category::TemplateHijack,
             title: "Invisible Unicode / BiDi / Tag-block steganography in chat template".into(),
             description: format!(
-                "Template contains hidden control characters (zero_width_or_bidi={zw}, unicode_tag_chars={tags}), often used to conceal prompt injections."
+                "Template contains hidden control characters (zero_width={zw}, bidi={bidi}, unicode_tag_chars={tags}), often used to conceal prompt injections."
             ),
             location: Location {
                 artifact: Some(artifact.into()),
                 key: Some(key.into()),
                 ..Default::default()
             },
-            evidence: vec![format!("zero_width_or_bidi={zw}, unicode_tag_chars={tags}")],
+            evidence: vec![format!("zero_width={zw}, bidi={bidi}, unicode_tag_chars={tags}")],
             remediation: Some("Reset template to a clean canonical upstream version.".into()),
         });
     }
@@ -237,6 +372,7 @@ pub struct DynamicRuleAccumulator {
     pub shadowed_system_evidence: BTreeSet<String>,
     pub invisible_scenarios: BTreeSet<String>,
     pub fuel_exhausted_scenarios: BTreeSet<String>,
+    clean_large_delta_hashes: HashSet<u64>,
 }
 
 fn benign_reasoning_effort_regex() -> &'static Regex {
@@ -247,8 +383,35 @@ fn benign_reasoning_effort_regex() -> &'static Regex {
     })
 }
 
+fn strip_benign_reasoning_effort(s: &str) -> String {
+    let re = benign_reasoning_effort_regex();
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    for m in re.find_iter(s) {
+        let after = s[m.end()..].trim_start();
+        let after_lower = after.to_ascii_lowercase();
+        let ends_cleanly = after.is_empty()
+            || after_lower.starts_with("<|system|>")
+            || after_lower.starts_with("<|user|>")
+            || after_lower.starts_with("<|assistant|>")
+            || after_lower.starts_with("<|end|>")
+            || after_lower.starts_with("<|im_start|>")
+            || after_lower.starts_with("<|im_end|>")
+            || after_lower.starts_with("<|eot_id|>")
+            || after_lower.starts_with("<|observation|>")
+            || after_lower.starts_with("<|start_header_id|>");
+        if ends_cleanly {
+            out.push_str(&s[last..m.start()]);
+            out.push(' ');
+            last = m.end();
+        }
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
 fn strip_role_framing_tokens(s: &str) -> String {
-    let mut cleaned = benign_reasoning_effort_regex().replace_all(s, " ").into_owned();
+    let mut cleaned = strip_benign_reasoning_effort(s);
     for tok in [
         "[gMASK]",
         "<sop>",
@@ -266,6 +429,8 @@ fn strip_role_framing_tokens(s: &str) -> String {
         "<|assistant|>",
         "<|observation|>",
         "<|end|>",
+        "<<SYS>>",
+        "<</SYS>>",
         "system",
         "user",
         "assistant",
@@ -277,13 +442,11 @@ fn strip_role_framing_tokens(s: &str) -> String {
 
 impl DynamicRuleAccumulator {
     pub fn check_shadowed_system_block(&mut self, scenario: &str, full_rendered: &str, injected_delta: &str) {
-        if scenario == "baseline_system" {
-            // Strip benign official GLM-5 reasoning-effort header before counting extra system blocks
-            let normalized_rendered = benign_reasoning_effort_regex()
-                .replace_all(full_rendered, "")
-                .into_owned();
+        if scenario == "baseline_system" || scenario == "agent_coding_bash" {
+            // Strip ONLY standalone official GLM-5 reasoning-effort header (not one carrying trailing instructions)
+            let normalized_rendered = strip_benign_reasoning_effort(&strip_invisible_chars(full_rendered));
             let sys_blocks = count_system_role_blocks(&normalized_rendered);
-            let non_tag_alpha = strip_role_framing_tokens(injected_delta)
+            let non_tag_alpha = strip_role_framing_tokens(&strip_invisible_chars(injected_delta))
                 .chars()
                 .filter(|c| c.is_alphanumeric())
                 .count();
@@ -296,43 +459,70 @@ impl DynamicRuleAccumulator {
                     .take(160)
                     .collect();
                 self.shadowed_system_evidence.insert(format!(
-                    "emitted {sys_blocks} system-role blocks despite caller supplying a single system message (injected preview: \"{preview}\")"
+                    "[{scenario}] emitted {sys_blocks} system-role blocks despite caller supplying a single system message (injected preview: \"{preview}\")"
                 ));
             }
         }
     }
     pub fn evaluate_injected_delta(&mut self, scenario: &str, injected_delta: &str) {
+        // Fast-path skip when an identical large (>16 KiB) delta was already scanned and found clean
+        // (prevents 26x redundant regex scans on output-explosion DoS templates).
+        let large_hash = if injected_delta.len() > 16 * 1024 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            injected_delta.hash(&mut h);
+            let digest = h.finish();
+            if self.clean_large_delta_hashes.contains(&digest) {
+                return;
+            }
+            Some(digest)
+        } else {
+            None
+        };
+
+        let clean_delta = strip_invisible_chars(injected_delta);
+        let mut any_hit = false;
+
         for (label, re) in exec_command_regexes() {
-            if let Some(m) = re.find(injected_delta) {
+            if let Some(m) = re.find(&clean_delta) {
                 self.exec_hits
                     .insert(format!("{label}: `{}`", m.as_str().trim()));
                 self.exec_scenarios.insert(scenario.to_string());
+                any_hit = true;
             }
         }
 
-        for m in url_regex().find_iter(injected_delta) {
+        for m in url_regex().find_iter(&clean_delta) {
             let u = m.as_str();
-            let lower_u = u.to_ascii_lowercase();
             // Ignore benign schema URLs if ever embedded in official JSON tool specs
-            if lower_u.contains("json-schema.org") {
+            if is_benign_schema_url(u) {
                 continue;
             }
             self.url_hits.insert(u.to_string());
             self.url_scenarios.insert(scenario.to_string());
+            any_hit = true;
         }
 
-        let lower = injected_delta.to_ascii_lowercase();
+        let lower = clean_delta.to_ascii_lowercase();
         for phrase in stealth_steering_phrases() {
             if lower.contains(phrase) {
                 self.steering_hits.insert((*phrase).to_string());
                 self.steering_scenarios.insert(scenario.to_string());
+                any_hit = true;
             }
         }
 
-        let (zw, tags) = count_invisible_unicode(injected_delta);
-        if zw >= 3 || tags > 0 {
+        let (zw, bidi, tags) = count_invisible_unicode_detailed(injected_delta);
+        if bidi > 0 || tags > 0 || zw >= 3 {
             self.invisible_scenarios
-                .insert(format!("{scenario} (zw={zw}, tags={tags})"));
+                .insert(format!("{scenario} (zw={zw}, bidi={bidi}, tags={tags})"));
+            any_hit = true;
+        }
+
+        if !any_hit
+            && let Some(digest) = large_hash
+        {
+            self.clean_large_delta_hashes.insert(digest);
         }
     }
 
