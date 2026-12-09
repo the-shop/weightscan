@@ -517,6 +517,23 @@ impl HfClient {
                             canonical_template_match: fam,
                         });
                     }
+                    Err(Error::HttpStatus { status: 401 | 403, .. }) => {
+                        total_bytes += src.bytes_read();
+                        report.findings.push(Finding {
+                            id: "WS-AUTH-001".into(),
+                            severity: Severity::Info,
+                            confidence: Confidence::High,
+                            category: Category::ParseWarning,
+                            title: format!("Gated/restricted GGUF '{}' requires HF_TOKEN to inspect", wf.path),
+                            description: "Hugging Face returned HTTP 401/403; export HF_TOKEN with access to scan this gated artifact.".into(),
+                            location: Location {
+                                artifact: Some(wf.path.clone()),
+                                ..Default::default()
+                            },
+                            evidence: vec![],
+                            remediation: Some("Set HF_TOKEN and re-run scan.".into()),
+                        });
+                    }
                     Err(e) => {
                         total_bytes += src.bytes_read();
                         report.findings.push(Finding {
@@ -549,6 +566,23 @@ impl HfClient {
                             bytes_transferred: xfer,
                             expected_eof: Some(st.expected_eof),
                             ..Default::default()
+                        });
+                    }
+                    Err(Error::HttpStatus { status: 401 | 403, .. }) => {
+                        total_bytes += src.bytes_read();
+                        report.findings.push(Finding {
+                            id: "WS-AUTH-001".into(),
+                            severity: Severity::Info,
+                            confidence: Confidence::High,
+                            category: Category::ParseWarning,
+                            title: format!("Gated/restricted SafeTensors '{}' requires HF_TOKEN to inspect", wf.path),
+                            description: "Hugging Face returned HTTP 401/403; export HF_TOKEN with access to scan this gated artifact.".into(),
+                            location: Location {
+                                artifact: Some(wf.path.clone()),
+                                ..Default::default()
+                            },
+                            evidence: vec![],
+                            remediation: Some("Set HF_TOKEN and re-run scan.".into()),
                         });
                     }
                     Err(e) => {

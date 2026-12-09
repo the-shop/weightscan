@@ -9,6 +9,7 @@ use weightscan_core::lockfile::pull::{PullOptions, pull_target};
 use weightscan_core::lockfile::verify_lockfile;
 use weightscan_core::remediate::{reset_template_file, sanitize_file};
 use weightscan_core::repo::hf::{HfClient, parse_hf_target};
+use weightscan_core::repo::hub_crawl::{HubCrawlOptions, HubSort, run_hub_crawl};
 use weightscan_core::scan::{ScanOptions, scan_target};
 use weightscan_core::{ScanPolicy, Severity, fixtures, report};
 
@@ -132,6 +133,39 @@ enum Commands {
     Fixtures {
         #[arg(long, default_value = "./weightscan-fixtures")]
         out_dir: PathBuf,
+    },
+    /// Zero-download scan of the top N Hugging Face Hub models by popularity and/or activity
+    ScanHub {
+        /// Number of unique top models to scan
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Ranking feed: blended (popularity + trending), downloads, trending, or recent
+        #[arg(long, default_value = "blended")]
+        sort: HubSort,
+        /// Optional Hugging Face filter tag (e.g. gguf, safetensors)
+        #[arg(long)]
+        filter: Option<String>,
+        /// Concurrent repo workers
+        #[arg(long, default_value_t = 6)]
+        concurrency: usize,
+        /// Include gated repositories (requires HF_TOKEN)
+        #[arg(long)]
+        include_gated: bool,
+        /// Per-repository timeout in seconds
+        #[arg(long, default_value_t = 45)]
+        repo_timeout: u64,
+        /// Output JSONL file (one scan record per line, resumable)
+        #[arg(long, default_value = "reports/hf-top1000.jsonl")]
+        output: PathBuf,
+        /// Markdown summary report path
+        #[arg(long, default_value = "reports/hf-top1000-summary.md")]
+        summary: PathBuf,
+        /// Resume from an existing output JSONL file instead of starting fresh
+        #[arg(long)]
+        resume: bool,
+        /// Exit code 1 if any MALICIOUS repository is found
+        #[arg(long)]
+        fail_on_malicious: bool,
     },
 }
 
@@ -346,6 +380,76 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 out_dir.display()
             );
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::ScanHub {
+            limit,
+            sort,
+            filter,
+            concurrency,
+            include_gated,
+            repo_timeout,
+            output,
+            summary,
+            resume,
+            fail_on_malicious,
+        } => {
+            let token = std::env::var("HF_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let opts = HubCrawlOptions {
+                limit,
+                sort,
+                filter,
+                concurrency,
+                skip_gated: !include_gated && token.is_none(),
+                repo_timeout_secs: repo_timeout,
+                output_jsonl: output.clone(),
+                summary_md: Some(summary.clone()),
+                resume,
+                token,
+                ..Default::default()
+            };
+            eprintln!(
+                "Discovering top {} Hugging Face models (sort={:?}, concurrency={})...",
+                opts.limit, opts.sort, opts.concurrency
+            );
+            let sum = run_hub_crawl(&opts, |idx, total, rec| {
+                let tag = match rec.verdict {
+                    Some(v) => format!("{v} ({}/100)", rec.risk_score),
+                    None => rec.status.clone(),
+                };
+                eprintln!(
+                    "[{idx}/{total}] {} [{}] -> {} ({} transferred / {} covered)",
+                    rec.repo_id,
+                    rec.source_feed,
+                    tag,
+                    terminal::format_bytes(rec.bytes_transferred),
+                    terminal::format_bytes(rec.total_artifact_bytes),
+                );
+            })
+            .await?;
+
+            println!(
+                "=== Hugging Face Hub Scan Complete ({}s) ===\nCandidates: {} | Scanned: {} | Clean: {} | Advisory: {} | Suspicious: {} | Malicious: {} | Gated skipped: {} | Errors: {}\nBandwidth:  {} transferred vs {} covered\nJSONL:      {}\nSummary MD: {}",
+                sum.elapsed_secs,
+                sum.total_candidates,
+                sum.scanned,
+                sum.clean,
+                sum.advisory,
+                sum.suspicious,
+                sum.malicious,
+                sum.skipped_gated,
+                sum.errors,
+                terminal::format_bytes(sum.total_bytes_transferred),
+                terminal::format_bytes(sum.total_artifact_bytes),
+                output.display(),
+                summary.display(),
+            );
+            if fail_on_malicious && sum.malicious > 0 {
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
     }
 }

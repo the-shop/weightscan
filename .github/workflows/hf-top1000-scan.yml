@@ -1,0 +1,66 @@
+name: Hugging Face Top-1000 Zero-Download Scan
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Number of top HF models to scan"
+        required: false
+        default: "1000"
+      sort:
+        description: "Ranking feed (blended, downloads, trending, recent)"
+        required: false
+        default: "blended"
+      filter:
+        description: "Optional HF filter tag (e.g. gguf, safetensors; leave blank for all)"
+        required: false
+        default: ""
+      concurrency:
+        description: "Concurrent workers"
+        required: false
+        default: "6"
+
+jobs:
+  scan-hf-top1000:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run zero-download HF Top-1000 scan
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          FILTER_ARGS=()
+          if [ -n "${{ github.event.inputs.filter }}" ]; then
+            FILTER_ARGS+=(--filter "${{ github.event.inputs.filter }}")
+          fi
+          ./target/release/weightscan scan-hub \
+            --limit "${{ github.event.inputs.limit || '1000' }}" \
+            --sort "${{ github.event.inputs.sort || 'blended' }}" \
+            --concurrency "${{ github.event.inputs.concurrency || '6' }}" \
+            --output reports/hf-top1000.jsonl \
+            --summary reports/hf-top1000-summary.md \
+            "${FILTER_ARGS[@]}"
+
+      - name: Publish Markdown summary to workflow page
+        if: always() && hashFiles('reports/hf-top1000-summary.md') != ''
+        run: cat reports/hf-top1000-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hf-top1000-scan-report
+          path: |
+            reports/hf-top1000.jsonl
+            reports/hf-top1000-summary.md
+          retention-days: 30

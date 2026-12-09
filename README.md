@@ -54,7 +54,17 @@ weightscan guard --shell zsh
 # Generate inert synthetic clean & malicious fixtures to test locally
 weightscan fixtures --out-dir ./demo-fixtures
 weightscan scan ./demo-fixtures/infected_tail_and_template.gguf
+
+# Zero-download sweep of the top 1,000 Hugging Face models by popularity + trending activity
+weightscan scan-hub --limit 1000 --sort blended --concurrency 6 \
+  --output reports/hf-top1000.jsonl \
+  --summary reports/hf-top1000-summary.md \
+  --resume
 ```
+
+## Continuous Hugging Face Top-1000 Monitoring
+
+This repository ships with a GitHub Actions workflow (`.github/workflows/hf-top1000-scan.yml`) that runs `weightscan scan-hub --limit 1000 --sort blended` on a weekly schedule (or on-demand via **Actions → Run workflow**), writing the Markdown summary directly to the GitHub Job Summary and uploading the full JSONL + Markdown report as artifacts. Add an optional `HF_TOKEN` repository secret for higher Hugging Face API rate limits.
 
 ## Exit Codes
 
