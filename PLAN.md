@@ -1,6 +1,6 @@
 # `weightscan` — Implementation Plan & Architecture Decisions
 
-> **Status:** Approved & Locked — implementing Step 0 through Step 8  
+> **Status:** Implemented & Hardened (`v0.2.0` + post-audit hardening `ed89bbf` — Steps 0–8, `scan-hub` Top-1,000 crawler, and 100-test security/precision suite complete). See [`README.md`](README.md), [`docs/RULES.md`](docs/RULES.md), [`CHANGELOG.md`](CHANGELOG.md), and [`runs/`](runs/README.md) for current usage and scan archives.  
 > **Scope:** Option 2 — Zero-Download Pre-Flight Scanner (A) + Sandboxed Chat-Template Fuzzer & Canonical Differ (B) + Pull-Time Guard & `models.lock` (C)  
 > **Stack:** Rust workspace (`weightscan-core` library + `weightscan-cli` binary), **Apache-2.0** license  
 > **Extras:** Inert synthetic malicious test fixtures (poisoned GGUF tail/gap, obfuscated Jinja hijack, SafeTensors tail/hole, PyTorch ZIP/pickle polyglot, Ollama template/system injection)
@@ -63,7 +63,7 @@ The original research brief holds strongly, with **3 critical reality refinement
 | D6 | **HTTP Redirects & Auth** | Strip `Authorization` on cross-host redirects; cache resolved CDN URL per file during a scan | Protects `HF_TOKEN` on private/gated repos and avoids repeating 302 hops across multi-range reads (header + gaps + tail). |
 | D7 | **Remediation Safety** | Non-destructive by default (`-o <path>`); explicit `--in-place` uses atomic temp-file + rename | Prevents corrupting multi-GB local model files on error or interrupt. |
 | D8 | **Lockfile Format** | `models.lock` in TOML (`version = 1`) *(confirmable in §8)* | Human-readable, clean git diffs (like `Cargo.lock`/`uv.lock`), natively supported via `toml` + `serde`. |
-| D9 | **Guard Shell Integration** | Opt-in snippet generator (`weightscan guard init`) — never auto-edits dotfiles or overwrites binaries | Safe, reversible, zero surprise mutations to user PATH. |
+| D9 | **Guard Shell Integration** | Opt-in snippet generator (`weightscan guard --shell <bash\|zsh\|fish>`) — never auto-edits dotfiles or overwrites binaries | Safe, reversible, zero surprise mutations to user PATH. |
 | D10 | **Test Fixtures** | Programmatically generated inert synthetic fixtures (no real malware bytes ever committed) | Safe in public Git repos, deterministic, exact byte-offset assertions, won't trigger host AV/GitHub secret/malware blocks. |
 
 ### 4.2 Workspace Structure
