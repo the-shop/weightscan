@@ -4,12 +4,14 @@ pub mod pull;
 use crate::error::{Error, Result};
 use crate::model::{Provider, ScanReport, Verdict};
 use crate::remediate::sha256_file;
-use crate::repo::hf::{DEFAULT_HF_BASE, HfClient, parse_hf_target};
-use crate::repo::ollama::{DEFAULT_OLLAMA_REGISTRY, OllamaClient, parse_ollama_target};
+use crate::repo::hf::{DEFAULT_HF_BASE, HfClient, parse_hf_target, resolve_hf_token};
+use crate::repo::ollama::{OllamaClient, parse_ollama_target};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 pub const LOCKFILE_VERSION: u32 = 1;
 
@@ -70,6 +72,15 @@ impl ModelsLock {
         }
         let raw = fs::read_to_string(path)?;
         let parsed: Self = toml::from_str(&raw)?;
+        if parsed.version != LOCKFILE_VERSION {
+            return Err(Error::Parse {
+                format: "models.lock".into(),
+                message: format!(
+                    "unsupported lockfile version {} (expected {})",
+                    parsed.version, LOCKFILE_VERSION
+                ),
+            });
+        }
         Ok(parsed)
     }
 
@@ -77,12 +88,16 @@ impl ModelsLock {
         let mut sorted = self.clone();
         sorted.models.sort_by(|a, b| a.target.cmp(&b.target));
         let rendered = toml::to_string_pretty(&sorted)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, rendered)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(rendered.as_bytes())?;
+        tmp.flush()?;
+        let _ = tmp.as_file().sync_all();
+        tmp.persist(path).map_err(|e| Error::Io(e.error))?;
         Ok(())
     }
 
@@ -136,14 +151,10 @@ pub async fn verify_lockfile(
     let mut artifacts_checked = 0usize;
 
     let hf_client = if check_upstream {
-        let token = std::env::var("HF_TOKEN").ok().filter(|s| !s.trim().is_empty());
-        Some(HfClient::new(hf_base_override.unwrap_or(DEFAULT_HF_BASE), token)?)
-    } else {
-        None
-    };
-    let ollama_client = if check_upstream {
-        Some(OllamaClient::new(
-            ollama_base_override.unwrap_or(DEFAULT_OLLAMA_REGISTRY),
+        let token = resolve_hf_token();
+        Some(HfClient::new(
+            hf_base_override.unwrap_or(DEFAULT_HF_BASE),
+            token,
         )?)
     } else {
         None
@@ -164,7 +175,28 @@ pub async fn verify_lockfile(
                     });
                     continue;
                 }
-                let actual_size = fs::metadata(p)?.len();
+                let meta = match fs::metadata(p) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        issues.push(VerifyIssue {
+                            target: model.target.clone(),
+                            artifact: Some(lp.clone()),
+                            kind: "io_error".into(),
+                            detail: format!("failed to stat '{lp}': {e}"),
+                        });
+                        continue;
+                    }
+                };
+                if !meta.is_file() {
+                    issues.push(VerifyIssue {
+                        target: model.target.clone(),
+                        artifact: Some(lp.clone()),
+                        kind: "not_a_file".into(),
+                        detail: format!("locked local artifact '{lp}' is not a regular file"),
+                    });
+                    continue;
+                }
+                let actual_size = meta.len();
                 if actual_size != art.size {
                     issues.push(VerifyIssue {
                         target: model.target.clone(),
@@ -177,17 +209,37 @@ pub async fn verify_lockfile(
                     });
                     continue;
                 }
-                if !art.sha256.is_empty() {
-                    let actual_sha = sha256_file(p)?;
-                    if !actual_sha.eq_ignore_ascii_case(&art.sha256) {
+                if art.sha256.trim().is_empty() {
+                    issues.push(VerifyIssue {
+                        target: model.target.clone(),
+                        artifact: Some(lp.clone()),
+                        kind: "missing_sha256".into(),
+                        detail: format!(
+                            "locked local artifact '{lp}' is missing a pinned SHA-256 digest"
+                        ),
+                    });
+                    continue;
+                }
+                match sha256_file(p) {
+                    Ok(actual_sha) => {
+                        if !actual_sha.eq_ignore_ascii_case(&art.sha256) {
+                            issues.push(VerifyIssue {
+                                target: model.target.clone(),
+                                artifact: Some(lp.clone()),
+                                kind: "sha256_mismatch".into(),
+                                detail: format!(
+                                    "expected sha256 {}, got {}",
+                                    art.sha256, actual_sha
+                                ),
+                            });
+                        }
+                    }
+                    Err(e) => {
                         issues.push(VerifyIssue {
                             target: model.target.clone(),
                             artifact: Some(lp.clone()),
-                            kind: "sha256_mismatch".into(),
-                            detail: format!(
-                                "expected sha256 {}, got {}",
-                                art.sha256, actual_sha
-                            ),
+                            kind: "io_error".into(),
+                            detail: format!("failed to hash '{lp}': {e}"),
                         });
                     }
                 }
@@ -214,7 +266,14 @@ pub async fn verify_lockfile(
                                         });
                                     }
                                 }
-                                Ok((None, _, _, _, _)) => {}
+                                Ok((None, _, _, _, _)) => {
+                                    issues.push(VerifyIssue {
+                                        target: model.target.clone(),
+                                        artifact: None,
+                                        kind: "upstream_check_error".into(),
+                                        detail: "upstream Hugging Face response did not include a commit SHA".into(),
+                                    });
+                                }
                                 Err(e) => issues.push(VerifyIssue {
                                     target: model.target.clone(),
                                     artifact: None,
@@ -231,10 +290,14 @@ pub async fn verify_lockfile(
                         }
                     }
                 }
-                Provider::Ollama => {
-                    if let Some(ref client) = ollama_client {
-                        match parse_ollama_target(&model.target) {
-                            Ok(t) => match client.fetch_manifest_digest(&t).await {
+                Provider::Ollama => match parse_ollama_target(&model.target) {
+                    Ok(t) => {
+                        let client_res = match ollama_base_override {
+                            Some(base) => OllamaClient::new(base),
+                            None => OllamaClient::for_target(&t),
+                        };
+                        match client_res {
+                            Ok(client) => match client.fetch_manifest_digest(&t).await {
                                 Ok(live_digest) => {
                                     if live_digest != model.revision {
                                         issues.push(VerifyIssue {
@@ -258,12 +321,18 @@ pub async fn verify_lockfile(
                             Err(e) => issues.push(VerifyIssue {
                                 target: model.target.clone(),
                                 artifact: None,
-                                kind: "invalid_target".into(),
+                                kind: "upstream_check_error".into(),
                                 detail: e.to_string(),
                             }),
                         }
                     }
-                }
+                    Err(e) => issues.push(VerifyIssue {
+                        target: model.target.clone(),
+                        artifact: None,
+                        kind: "invalid_target".into(),
+                        detail: e.to_string(),
+                    }),
+                },
                 Provider::Local => {}
             }
         }

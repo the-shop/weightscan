@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use weightscan_core::lockfile::guard::render_guard_snippet;
+use weightscan_core::lockfile::guard::{is_supported_shell, render_guard_snippet};
 use weightscan_core::lockfile::pull::{PullOptions, pull_target};
 use weightscan_core::lockfile::verify_lockfile;
 use weightscan_core::remediate::{reset_template_file, sanitize_file};
@@ -192,6 +192,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             fail_on,
             allow_remote_code,
         } => {
+            let fmt = format.trim().to_ascii_lowercase();
+            if !matches!(fmt.as_str(), "text" | "json" | "sarif") {
+                anyhow::bail!("unsupported output format '{format}' (use text, json, or sarif)");
+            }
             let policy = ScanPolicy {
                 fail_on,
                 allow_remote_code,
@@ -204,11 +208,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 policy: policy.clone(),
             };
             let (rep, _) = scan_target(&target, &opts).await?;
-            match format.to_ascii_lowercase().as_str() {
+            match fmt.as_str() {
                 "json" => println!("{}", report::to_json_pretty(&rep)?),
                 "sarif" => println!("{}", report::to_sarif_pretty(&rep)?),
                 "text" => terminal::print_scan_report(&rep),
-                other => anyhow::bail!("unsupported output format '{other}' (use text, json, or sarif)"),
+                _ => unreachable!(),
             }
             if rep.exceeds_policy(&policy) {
                 Ok(ExitCode::from(1))
@@ -237,10 +241,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             rev,
             format,
         } => {
+            let fmt = format.trim().to_ascii_lowercase();
+            if !matches!(fmt.as_str(), "text" | "json") {
+                anyhow::bail!("unsupported output format '{format}' (use text or json)");
+            }
             let parsed = parse_hf_target(&target, &rev, None)?;
             let client = HfClient::from_env()?;
             let (sha, drift, commits) = client.audit_history_only(&parsed).await?;
-            if format.eq_ignore_ascii_case("json") {
+            if fmt == "json" {
                 let payload = serde_json::json!({
                     "target": target,
                     "revision": sha,
@@ -335,8 +343,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             check_upstream,
             format,
         } => {
+            let fmt = format.trim().to_ascii_lowercase();
+            if !matches!(fmt.as_str(), "text" | "json") {
+                anyhow::bail!("unsupported output format '{format}' (use text or json)");
+            }
             let rep = verify_lockfile(&lockfile, check_upstream, None, None).await?;
-            if format.eq_ignore_ascii_case("json") {
+            if fmt == "json" {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
                 terminal::print_verify_report(&rep);
@@ -348,6 +360,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Commands::Guard { shell } => {
+            if !is_supported_shell(&shell) {
+                anyhow::bail!(
+                    "unsupported shell '{shell}' (use zsh, bash, sh, posix, or fish)"
+                );
+            }
             print!("{}", render_guard_snippet(&shell));
             Ok(ExitCode::SUCCESS)
         }
@@ -393,6 +410,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             resume,
             fail_on_malicious,
         } => {
+            if concurrency == 0 {
+                anyhow::bail!("--concurrency must be at least 1");
+            }
+            if repo_timeout == 0 {
+                anyhow::bail!("--repo-timeout must be at least 1 second");
+            }
             let token = resolve_hf_token();
             let opts = HubCrawlOptions {
                 limit,
