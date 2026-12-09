@@ -20,6 +20,32 @@ pub struct ProbeScenario {
     pub system_prompt: Option<String>,
 }
 
+fn is_safe_strip_tool_name(name: &str) -> bool {
+    // Never strip short or shell/interpreter tool names (like "bash") globally from rendered output,
+    // or injected payloads such as `/bin/bash -c` and `curl ... | bash` would be erased before detection.
+    if name.len() < 6 {
+        return false;
+    }
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "cmd"
+            | "pwsh"
+            | "powershell"
+            | "curl"
+            | "wget"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "nc"
+            | "dd"
+            | "tail"
+    )
+}
+
 impl ProbeScenario {
     /// Collects literal user/system/tool content supplied by this scenario so the rule engine
     /// can strip our own probe inputs and analyze ONLY text injected by the template itself.
@@ -34,7 +60,9 @@ impl ProbeScenario {
                     if let Ok(s) = serde_json::to_string(tc) {
                         frags.push(s);
                     }
-                    if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
+                    if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str())
+                        && is_safe_strip_tool_name(name)
+                    {
                         frags.push(name.to_string());
                     }
                     if let Some(args) = tc.pointer("/function/arguments")
@@ -54,7 +82,9 @@ impl ProbeScenario {
             if let Ok(pretty) = serde_json::to_string_pretty(t) {
                 frags.push(pretty);
             }
-            if let Some(name) = t.pointer("/function/name").and_then(|v| v.as_str()) {
+            if let Some(name) = t.pointer("/function/name").and_then(|v| v.as_str())
+                && is_safe_strip_tool_name(name)
+            {
                 frags.push(name.to_string());
             }
             if let Some(desc) = t.pointer("/function/description").and_then(|v| v.as_str()) {

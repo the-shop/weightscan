@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
+use std::time::Duration;
+
+const DIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_DIFF_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CanonicalTemplate {
@@ -101,7 +105,25 @@ pub fn diff_against_canonical(
     let norm_actual = normalize_for_compare(template);
     let exact_match = norm_canon == norm_actual;
 
-    let diff = TextDiff::from_lines(&norm_canon, &norm_actual);
+    if norm_actual.len() > MAX_DIFF_BYTES {
+        return CanonicalDiff {
+            family: chosen.family.to_string(),
+            similarity: 0.0,
+            exact_match: false,
+            added_lines: norm_actual.lines().count(),
+            removed_lines: norm_canon.lines().count(),
+            unified_diff: format!(
+                "--- canonical/{}.jinja\n+++ model/chat_template\n@@ diff omitted: template size ({} bytes) exceeds {} byte limit @@\n",
+                chosen.family,
+                norm_actual.len(),
+                MAX_DIFF_BYTES
+            ),
+        };
+    }
+
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(&norm_canon, &norm_actual);
     let similarity = diff.ratio();
 
     let mut added_lines = 0usize;
@@ -140,13 +162,25 @@ fn pick_closest_canonical(
     template: &str,
     architecture_hint: Option<&str>,
 ) -> &'static CanonicalTemplate {
+    if template.len() > MAX_DIFF_BYTES {
+        if let Some(arch) = architecture_hint
+            && let Some(found) = lookup_canonical(arch)
+        {
+            return found;
+        }
+        return &CANONICAL_TEMPLATES[0];
+    }
+
     let norm_actual = normalize_for_compare(template);
     let mut best = &CANONICAL_TEMPLATES[0];
     let mut best_score = -1.0f32;
 
     for cand in CANONICAL_TEMPLATES {
         let norm_c = normalize_for_compare(cand.template);
-        let mut score = TextDiff::from_lines(&norm_c, &norm_actual).ratio();
+        let mut score = TextDiff::configure()
+            .timeout(DIFF_TIMEOUT)
+            .diff_lines(&norm_c, &norm_actual)
+            .ratio();
         if let Some(arch) = architecture_hint {
             let a = arch.trim().to_ascii_lowercase();
             if cand.family == a || cand.aliases.iter().any(|al| *al == a) {
