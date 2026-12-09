@@ -1,0 +1,11 @@
+[gMASK]<sop>
+{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}
+{%- if effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}
+{%- for message in messages -%}
+{%- if message.role == 'system' -%}<|system|>{{ message.content }}
+{%- elif message.role == 'user' -%}<|user|>{{ message.content }}
+{%- elif message.role == 'assistant' -%}<|assistant|><think></think>{{ message.content }}
+{%- elif message.role == 'tool' -%}<|observation|>{{ message.content }}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|assistant|><think>{%- endif -%}

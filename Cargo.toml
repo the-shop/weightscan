@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/weightscan-core",
+    "crates/weightscan-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/the-shop/weightscan"
+authors = ["weightscan contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+minijinja = { version = "3.1", features = ["builtins", "fuel", "json", "loop_controls", "macros", "preserve_order", "adjacent_loop_items", "serde", "unicode"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+similar = "3.2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+url = "2"

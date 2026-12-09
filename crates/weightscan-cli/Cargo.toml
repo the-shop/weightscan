@@ -1,0 +1,22 @@
+[package]
+name = "weightscan-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-download malware scanner, chat-template fuzzer, and pull-time guard for open-weight AI models"
+
+[[bin]]
+name = "weightscan"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+weightscan-core = { path = "../weightscan-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
