@@ -8,7 +8,7 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "LICENSE"
 repository = "https://github.com/the-shop/weightscan"
 authors = ["weightscan contributors"]
 

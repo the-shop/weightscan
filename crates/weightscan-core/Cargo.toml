@@ -2,7 +2,7 @@
 name = "weightscan-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Core zero-download security scanner, sandboxed template fuzzer, and pull-time guard for open-weight AI models"
